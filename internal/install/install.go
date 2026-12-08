@@ -1,0 +1,340 @@
+// Package install writes the fábrica arriba into a target repo: the factory's
+// skills, each task's code and its workflow, and the lock that records them.
+package install
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Conversational skills are never listed: the factory runs unattended, so they
+// have no use there.
+var taskSkills = map[string][]string{
+	"review": {"yun-review-work"},
+}
+
+const sharedSkills = "_yun-shared"
+
+type Options struct {
+	Repo          string
+	YunqueSource  string
+	YunqueVersion string
+	CheckName     string
+	FraguaVersion string
+	CrisolVersion string
+	Assets        fs.FS
+	In            io.Reader
+	Out           io.Writer
+}
+
+var shaPattern = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+
+// Run installs everything or nothing a re-run would not repair: it validates
+// and fetches first, so a bad sha or an unreachable Yunque leaves the repo as it was.
+func Run(o Options) error {
+	if !shaPattern.MatchString(o.YunqueVersion) {
+		return fmt.Errorf("--version %q is not a Yunque commit sha", o.YunqueVersion)
+	}
+	if info, err := os.Stat(o.Repo); err != nil || !info.IsDir() {
+		return fmt.Errorf("--repo %q is not a directory", o.Repo)
+	}
+	tasks, err := listTasks(o.Assets)
+	if err != nil {
+		return err
+	}
+	checkName, err := resolveCheckName(o)
+	if err != nil {
+		return err
+	}
+	workflows := map[string][]byte{}
+	for _, task := range tasks {
+		rendered, err := renderWorkflow(o.Assets, task, checkName, o.CrisolVersion)
+		if err != nil {
+			return err
+		}
+		workflows[task] = rendered
+	}
+
+	yunque, sha, cleanup, err := fetchYunque(o.YunqueSource, o.YunqueVersion)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	skills := skillNames(tasks)
+	for _, name := range append([]string{sharedSkills}, skills...) {
+		if _, err := os.Stat(filepath.Join(yunque, "skills", name)); err != nil {
+			return fmt.Errorf("yunque@%s has no skills/%s", sha, name)
+		}
+	}
+	skillsDir := filepath.Join(o.Repo, ".agents", "skills")
+	if err := checkSymlinkFree(o.Repo); err != nil {
+		return err
+	}
+
+	for _, name := range append([]string{sharedSkills}, skills...) {
+		if err := replaceDir(filepath.Join(skillsDir, name), func(dst string) error {
+			return copyDisk(filepath.Join(yunque, "skills", name), dst)
+		}); err != nil {
+			return err
+		}
+	}
+	if err := linkClaudeSkills(o.Repo); err != nil {
+		return err
+	}
+
+	for _, task := range tasks {
+		taskDir := filepath.Join(o.Repo, ".crisol", "agent-workflows", task)
+		// Wiped first so a file the task dropped does not linger in the repo.
+		if err := replaceDir(taskDir, func(dst string) error {
+			return copyTaskCode(o.Assets, path.Join("tasks", task), dst)
+		}); err != nil {
+			return err
+		}
+		wf := filepath.Join(o.Repo, ".github", "workflows", "agent-"+task+".yml")
+		if err := writeFile(wf, workflows[task], 0o644); err != nil {
+			return err
+		}
+	}
+
+	lock := renderLock(sha, o.FraguaVersion, skills, tasks)
+	if err := writeFile(filepath.Join(o.Repo, ".fragua", "lock"), []byte(lock), 0o644); err != nil {
+		return err
+	}
+	fmt.Fprintf(o.Out, "installed %s at yunque@%s into %s\n", strings.Join(tasks, ", "), sha, o.Repo)
+	return nil
+}
+
+func skillNames(tasks []string) []string {
+	seen := map[string]bool{}
+	var names []string
+	for _, task := range tasks {
+		for _, s := range taskSkills[task] {
+			if !seen[s] {
+				seen[s] = true
+				names = append(names, s)
+			}
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func listTasks(assets fs.FS) ([]string, error) {
+	entries, err := fs.ReadDir(assets, "tasks")
+	if err != nil {
+		return nil, err
+	}
+	var tasks []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if _, ok := taskSkills[e.Name()]; !ok {
+			return nil, fmt.Errorf("task %q embeds no skill list; add it to taskSkills", e.Name())
+		}
+		tasks = append(tasks, e.Name())
+	}
+	return tasks, nil
+}
+
+func resolveCheckName(o Options) (string, error) {
+	name := strings.TrimSpace(o.CheckName)
+	if name == "" && o.In != nil {
+		fmt.Fprint(o.Out, "Name of the PR check the review waits on (as GitHub shows it): ")
+		line, err := bufio.NewReader(o.In).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		name = strings.TrimSpace(line)
+	}
+	if name == "" {
+		return "", errors.New("--check-name is required: the workflow refuses a PR whose check is red")
+	}
+	if strings.ContainsAny(name, "\r\n") {
+		return "", errors.New("--check-name must be one line")
+	}
+	return name, nil
+}
+
+var plainYAML = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9 _.-]*$`)
+var yamlWords = map[string]bool{"true": true, "false": true, "null": true, "yes": true, "no": true, "on": true, "off": true}
+
+// yamlScalar leaves a plain name bare so the workflow reads as a hand-written
+// one, and JSON-quotes anything YAML could misread (a colon, a leading `#`, `on`).
+func yamlScalar(s string) string {
+	if plainYAML.MatchString(s) && !yamlWords[strings.ToLower(s)] {
+		return s
+	}
+	quoted, _ := json.Marshal(s)
+	return string(quoted)
+}
+
+func renderWorkflow(assets fs.FS, task, checkName, crisolVersion string) ([]byte, error) {
+	tmpl, err := fs.ReadFile(assets, "workflows/"+task+".yml")
+	if err != nil {
+		return nil, fmt.Errorf("task %q has no workflow template: %w", task, err)
+	}
+	out := strings.NewReplacer(
+		"@@CHECK_NAME@@", yamlScalar(checkName),
+		"@@CRISOL_VERSION@@", crisolVersion,
+	).Replace(string(tmpl))
+	if strings.Contains(out, "@@") {
+		return nil, fmt.Errorf("workflow template for %q has an unfilled placeholder", task)
+	}
+	return []byte(out), nil
+}
+
+func renderLock(sha, fraguaVersion string, skills, tasks []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "yunque@%s\nfragua@%s\n", sha, fraguaVersion)
+	for _, s := range skills {
+		b.WriteString(s + "\n")
+	}
+	for _, t := range tasks {
+		b.WriteString("task:" + t + "\n")
+	}
+	return b.String()
+}
+
+// Returns the full sha so the lock pins the exact commit even when the caller
+// gave an abbreviation.
+func fetchYunque(source, sha string) (dir, full string, cleanup func(), err error) {
+	tmp, err := os.MkdirTemp("", "fragua-yunque-")
+	if err != nil {
+		return "", "", nil, err
+	}
+	cleanup = func() { os.RemoveAll(tmp) }
+	dir = filepath.Join(tmp, "yunque")
+	git := func(args ...string) (string, error) {
+		out, err := exec.Command("git", args...).CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(out)))
+		}
+		return strings.TrimSpace(string(out)), nil
+	}
+	if _, err := git("clone", "--quiet", "--no-checkout", source, dir); err != nil {
+		cleanup()
+		return "", "", nil, err
+	}
+	if _, err := git("-C", dir, "checkout", "--quiet", "--detach", sha); err != nil {
+		cleanup()
+		return "", "", nil, fmt.Errorf("yunque has no commit %s: %w", sha, err)
+	}
+	if full, err = git("-C", dir, "rev-parse", "HEAD"); err != nil {
+		cleanup()
+		return "", "", nil, err
+	}
+	return dir, full, cleanup, nil
+}
+
+// checkSymlinkFree refuses before any write: replacing a real .claude/skills
+// would delete the repo's own skills.
+func checkSymlinkFree(repo string) error {
+	link := filepath.Join(repo, ".claude", "skills")
+	info, err := os.Lstat(link)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("%s exists and is not a symlink; move it so the vendored skills can be found", link)
+	}
+	return nil
+}
+
+func linkClaudeSkills(repo string) error {
+	link := filepath.Join(repo, ".claude", "skills")
+	const target = "../.agents/skills"
+	if got, err := os.Readlink(link); err == nil && got == target {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		return err
+	}
+	os.Remove(link)
+	return os.Symlink(target, link)
+}
+
+func replaceDir(dst string, fill func(dst string) error) error {
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	return fill(dst)
+}
+
+func writeFile(p string, data []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, data, mode)
+}
+
+// copyTaskCode skips *.test.ts: the tests exercise fragua's code and run in
+// fragua's CI. In a repo with no Bun, a vendored test would fail a PR nobody
+// there can fix.
+func copyTaskCode(assets fs.FS, src, dst string) error {
+	return fs.WalkDir(assets, src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel := strings.TrimPrefix(strings.TrimPrefix(p, src), "/")
+		if d.IsDir() {
+			if rel == "" {
+				return nil
+			}
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		if strings.HasSuffix(p, ".test.ts") {
+			return nil
+		}
+		data, err := fs.ReadFile(assets, p)
+		if err != nil {
+			return err
+		}
+		// An embedded file reports a read-only mode, so scripts are marked by suffix.
+		mode := os.FileMode(0o644)
+		if strings.HasSuffix(p, ".sh") {
+			mode = 0o755
+		}
+		return writeFile(filepath.Join(dst, rel), data, mode)
+	})
+}
+
+func copyDisk(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return writeFile(target, data, info.Mode().Perm())
+	})
+}
