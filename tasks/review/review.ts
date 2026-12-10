@@ -38,6 +38,8 @@ export interface ReviewOptions {
   outDir: string;
   env: Record<string, string | undefined>;
   cwd: string;
+  // The stamp is read from the base checkout, not the PR head.
+  lockPath?: string;
   templatePath?: string;
   install?: string[];
 }
@@ -190,7 +192,8 @@ async function extractAndWrite(options: ReviewOptions, run: RunResult, tip: stri
   const diff = git(cwd, ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", `origin/${baseRef}...${tip}`]);
   const { inline, dropped } = partitionByDiff(extraction.findings, commentableLines(diff));
   const { verdict, mismatch } = deriveVerdict(extraction);
-  const yunqueSha = readYunqueSha(readFileSync(path.join(git(cwd, ["rev-parse", "--show-toplevel"]).trim(), ".fragua/lock"), "utf8"));
+  const lockPath = options.lockPath ?? path.join(git(cwd, ["rev-parse", "--show-toplevel"]).trim(), ".fragua/lock");
+  const yunqueSha = readYunqueSha(readFileSync(lockPath, "utf8"));
   const body = reviewBody({ verdict, summary: extraction.summary, mismatch, dropped, stamp: { agent: AGENT, model: MODEL, yunqueSha } });
 
   writeFileSync(path.join(outDir, "review-request.json"), JSON.stringify(buildReviewRequest({ commitId: tip, body, inline })));
@@ -213,10 +216,10 @@ export async function review(options: ReviewOptions): Promise<number> {
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({ options: { inputs: { type: "string" }, out: { type: "string" } } });
+  const { values } = parseArgs({ options: { inputs: { type: "string" }, out: { type: "string" }, lock: { type: "string" } } });
   if (values.inputs === undefined || values.out === undefined) {
-    console.error("Usage: bun review.ts --inputs <dir> --out <dir>");
+    console.error("Usage: bun review.ts --inputs <dir> --out <dir> [--lock <path>]");
     process.exit(2);
   }
-  process.exit(await review({ inputsDir: values.inputs, outDir: values.out, env: process.env, cwd: process.cwd() }));
+  process.exit(await review({ inputsDir: values.inputs, outDir: values.out, env: process.env, cwd: process.cwd(), lockPath: values.lock }));
 }

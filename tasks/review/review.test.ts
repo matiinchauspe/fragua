@@ -127,6 +127,17 @@ describe("review", () => {
     expect(existsSync(path.join(out, "failure_reason.txt"))).toBe(false);
   });
 
+  test("the stamp is read from lockPath, not from the PR checkout", async () => {
+    const baseLock = path.join(root, "base-lock");
+    writeFileSync(baseLock, "yunque@1111111111111111111111111111111111111111\nyun-review-work\n");
+    rmSync(path.join(repo, ".fragua"), { recursive: true });
+    plant({ verdict: "APPROVED", summary: "ok", findings: [] });
+
+    expect(await run({ lockPath: baseLock })).toBe(0);
+
+    expect(JSON.parse(output("review-request.json")).body).toContain("yunque@1111111111111111111111111111111111111111");
+  });
+
   test("an extraction that says APPROVED over a confirmed CRITICAL yields ESCALATED and names the mismatch", async () => {
     plant({
       verdict: "APPROVED",

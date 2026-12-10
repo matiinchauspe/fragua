@@ -35,6 +35,7 @@ jobs:
       BASE_REF: ${{ github.event.pull_request.base.ref }}
       CHECK_NAME: @@CHECK_NAME@@
       RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      BASE_DIR: ${{ github.workspace }}/base
 
     steps:
       - name: Mint the start token
@@ -58,16 +59,27 @@ jobs:
           gh api -X DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/agent%3Ablocked" --silent || true
           gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f 'labels[]=agent:in-progress' --silent
 
+      - name: Checkout the base
+        # GitHub takes this workflow from the base, so the code it runs comes from there too: a PR
+        # branched before `fragua install`, or before an upgrade, has no task code or the old one.
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          path: base
+          persist-credentials: false
+
       - name: Checkout the pull request
         # The branch as it stands now, not the sha in the label event: a queued
         # run would otherwise lease against a sha the branch already left.
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.ref }}
+          path: pr
           fetch-depth: 0
           persist-credentials: false
 
       - name: Record the head sha
+        working-directory: pr
         run: echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Refuse a red PR, wait for a pending one
@@ -101,6 +113,7 @@ jobs:
           done
 
       - name: Prefetch the review inputs
+        working-directory: pr
         # The agent step has no GitHub token and shares a VM with the App key, so it reads only
         # the PR body and text from authors who could already push a workflow that reads the key.
         env:
@@ -187,7 +200,8 @@ jobs:
         id: review
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: bun .crisol/agent-workflows/review/review.ts --inputs "$RUNNER_TEMP/review-inputs" --out "$RUNNER_TEMP"
+        working-directory: pr
+        run: bun "$BASE_DIR/.crisol/agent-workflows/review/review.ts" --inputs "$RUNNER_TEMP/review-inputs" --out "$RUNNER_TEMP" --lock "$BASE_DIR/.fragua/lock"
 
       - name: Keep the Crisol log
         # The only record of how many turns Crisol gave the agent, and why.
@@ -217,7 +231,8 @@ jobs:
         if: always() && steps.publish-token.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
-        run: bash .crisol/agent-workflows/review/push-fixes.sh
+        working-directory: pr
+        run: bash "$BASE_DIR/.crisol/agent-workflows/review/push-fixes.sh"
 
       - name: Post the review
         env:
