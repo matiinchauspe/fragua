@@ -294,6 +294,26 @@ describe("review, when the Run does not verify", () => {
     expect(existsSync(path.join(out, "green-prefix.txt"))).toBe(false);
   });
 
+  test.each([
+    ["no config file", (r: string) => rmSync(path.join(r, ".crisol/config.toml"))],
+    ["a config with no gates key", (r: string) => writeFileSync(path.join(r, ".crisol/config.toml"), "[run]\nx = 1\n")],
+    ["a blank gate", (r: string) => writeFileSync(path.join(r, ".crisol/config.toml"), 'gates = [""]\n')],
+    ["an empty gates list", (r: string) => writeFileSync(path.join(r, ".crisol/config.toml"), "gates = []\n")],
+  ])("a base with %s keeps no fix, even from a Run that verified", async (_name, strip) => {
+    strip(repo);
+    sh(repo, "add", "-A");
+    sh(repo, "commit", "-qm", "strip the Gates");
+    env.HEAD_SHA = sh(repo, "rev-parse", "HEAD");
+    plant({ verdict: "APPROVED", summary: "Fine.", findings: [] });
+    fixes(GOOD(1));
+
+    expect(await run()).toBe(1);
+
+    expect(reason()).toContain("declares no Gate");
+    expect(existsSync(path.join(out, "green-prefix.txt"))).toBe(false);
+    noReview();
+  });
+
   test("parked fails with the agent's Final message as the reason, and pushes nothing", async () => {
     env.FAKE_STATUS = "parked";
     env.FAKE_FINAL = "Which retention do you want?\nCRISOL-STOP: parked";

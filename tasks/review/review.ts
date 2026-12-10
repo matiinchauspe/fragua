@@ -102,15 +102,18 @@ function commitsAbove(cwd: string, base: string, tip: string): Commit[] {
     });
 }
 
+// Read at the PR head, as Crisol does: a commit of the agent's must not pick its own Gates.
+function baseGates(cwd: string, headSha: string): string[] {
+  const config = Bun.spawnSync(["git", "show", `${headSha}:.crisol/config.toml`], { cwd, stdout: "pipe", stderr: "pipe" });
+  return config.exitCode === 0 ? readGates(config.stdout.toString()) : [];
+}
+
 /** A Run that did not converge may still hold good fixes: the Gates only judged its last state. */
-async function keepGreenPrefix(options: ReviewOptions, run: RunResult, headSha: string): Promise<Error> {
+async function keepGreenPrefix(options: ReviewOptions, run: RunResult, headSha: string, gates: string[]): Promise<Error> {
   const { cwd, env, outDir } = options;
   const reason = outcomeReason(run);
   if (!run.fetchBack) return new Error(`${reason}; its branch did not come back, so no fix is kept`);
 
-  const config = Bun.spawnSync(["git", "show", `${headSha}:.crisol/config.toml`], { cwd, stdout: "pipe", stderr: "pipe" });
-  // Read from the base, as Crisol does: a commit of the agent's must not pick its own Gates.
-  const gates = config.exitCode === 0 ? readGates(config.stdout.toString()) : [];
   const runner = createGateRunner({
     cwd,
     headSha,
@@ -137,6 +140,11 @@ async function runReview(options: ReviewOptions): Promise<void> {
   const headSha = required(env, "HEAD_SHA");
   const baseRef = required(env, "BASE_REF");
 
+  const gates = baseGates(cwd, headSha);
+  if (gates.every((gate) => gate.trim() === "")) {
+    throw new Error(`\`.crisol/config.toml\` at \`${headSha}\` declares no Gate, so the review would push fixes nothing verified; no fix is kept`);
+  }
+
   // Crisol's Clone sees only the host's local refs, so the fixed point travels as a sha.
   const fixedPoint = git(cwd, ["merge-base", `origin/${baseRef}`, headSha]).trim();
   const taskText = [
@@ -154,7 +162,7 @@ async function runReview(options: ReviewOptions): Promise<void> {
     ["--file", taskFile, ...contexts, "--base", headSha, "--max-iterations", String(MAX_ITERATIONS)],
     RUN_TIMEOUT_MINUTES,
   );
-  if (run.status === "not-converged") throw await keepGreenPrefix(options, run, headSha);
+  if (run.status === "not-converged") throw await keepGreenPrefix(options, run, headSha, gates);
   if (run.status !== "verified") throw new Error(outcomeReason(run));
   if (!run.fetchBack) throw new Error(`Fetch-back did not bring \`${run.branch}\` into the checkout`);
 
