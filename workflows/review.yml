@@ -93,32 +93,41 @@ jobs:
           reason() { printf '%s\n' "$1" > "$RUNNER_TEMP/failure_reason.txt"; }
           start=$(date +%s)
           deadline=$(( start + WAIT_SECONDS ))
-          # A check run exists only once its job starts, so CI still queued looks like a wrong
-          # name. Another check completing at the sha shows CI is running; the grace covers a
-          # repo with no other check. A skipped one shows nothing: the label this run adds starts
-          # a run of this workflow that skips at once.
           grace_end=$(( start + GRACE_SECONDS ))
-          # This run's own check run is excluded: it stays pending until the run ends, so a
-          # same-named job would make the poll wait on itself.
+          missing() {
+            reason "no check run is named \`${CHECK_NAME}\` at \`${HEAD_SHA}\`; the check runs there are: ${names:-none}"
+            echo "::error::no check run named '$CHECK_NAME' at $HEAD_SHA; the check runs there are: ${names:-none}"
+            exit 1
+          }
           while :; do
             state=$(gh api --paginate "repos/$GH_REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
-              --jq '.check_runs[] | {name, status, conclusion, id, details_url}' | jq -sr --arg name "$CHECK_NAME" --arg run "$GITHUB_RUN_ID" '
-                map(select(((.details_url // "") | contains("/actions/runs/" + $run + "/")) | not)) as $runs
+              --jq '.check_runs[] | {name, status, conclusion, id, details_url, suite: .check_suite.id}' | jq -sr --arg name "$CHECK_NAME" --arg run "$GITHUB_RUN_ID" '
+                # Own run excluded: a same-named job would wait on itself. Skipped runs excluded:
+                # the label this run adds starts a sibling run that skips.
+                . as $all
+                | map(select(((.details_url // "") | contains("/actions/runs/" + $run + "/")) | not)) as $runs
                 | ([$runs[] | select(.name == $name)] | sort_by(.id) | last) as $c
+                | ([$runs[] | select(.conclusion != "skipped")]) as $others
                 | (if $c == null then "none" elif $c.status != "completed" then "pending" else $c.conclusion end),
-                  ([$runs[] | select(.status == "completed" and .conclusion != "skipped")] | length),
+                  ([$others[] | select(.status != "completed")] | length),
+                  ([$others[] | select(.status == "completed")] | length),
+                  ([(($all[] | select((.details_url // "") | contains("/actions/runs/" + $run + "/")) | .suite), 0)] | first),
                   ([$runs[].name | gsub("[\\x00-\\x1f]"; " ")] | unique | join(", "))')
             # The command substitution drops the trailing newline, so an empty last line (no
             # names) makes the final read hit EOF and return 1.
-            { IFS= read -r conclusion; IFS= read -r completed; IFS= read -r names; } <<< "$state" || true
+            { IFS= read -r conclusion; IFS= read -r active; IFS= read -r completed; IFS= read -r own; IFS= read -r names; } <<< "$state" || true
             case "$conclusion" in
-              success) echo "'$CHECK_NAME' is green at $HEAD_SHA"; break ;;
+              success|skipped|neutral) echo "'$CHECK_NAME' is $conclusion at $HEAD_SHA"; break ;;
               pending) ;;
               none)
-                if [ "$completed" -gt 0 ] || [ "$(date +%s)" -ge "$grace_end" ]; then
-                  reason "no check run is named \`${CHECK_NAME}\` at \`${HEAD_SHA}\`; the check runs there are: ${names:-none}"
-                  echo "::error::no check run named '$CHECK_NAME' at $HEAD_SHA; the check runs there are: ${names:-none}"
-                  exit 1
+                # A check run may not exist until its job starts (a `needs:` job has none until its
+                # dependency completes), so absence is not final while a workflow run is alive.
+                # Suites with no check runs are ignored: an app that never reports can stay queued forever.
+                alive=$(gh api --paginate "repos/$GH_REPO/commits/$HEAD_SHA/check-suites?per_page=100" \
+                  --jq '.check_suites[] | {id, status, latest_check_runs_count}' | jq -sr --argjson own "${own:-0}" '
+                    [.[] | select(.id != $own and .status != "completed" and .latest_check_runs_count > 0)] | length')
+                if [ "$active" -eq 0 ] && [ "$alive" -eq 0 ] && { [ "$completed" -gt 0 ] || [ "$(date +%s)" -ge "$grace_end" ]; }; then
+                  missing
                 fi ;;
               *)
                 reason "\`${CHECK_NAME}\` is red at \`${HEAD_SHA}\`; fix it and re-add \`agent:review\`"
@@ -126,6 +135,7 @@ jobs:
                 exit 1 ;;
             esac
             if [ "$(date +%s)" -ge "$deadline" ]; then
+              [ "$conclusion" = none ] && missing
               reason "\`${CHECK_NAME}\` did not finish within $(( WAIT_SECONDS / 60 )) minutes at \`${HEAD_SHA}\`; re-add \`agent:review\` once it has"
               echo "::error::'$CHECK_NAME' still $conclusion at $HEAD_SHA"
               exit 1
