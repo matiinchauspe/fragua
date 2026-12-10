@@ -2,6 +2,9 @@ package install
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,6 +69,47 @@ func opts(repo, yunque, sha string) Options {
 		FraguaVersion: "v9.9.9", CrisolVersion: fragua.CrisolVersion, Assets: fragua.Assets,
 		Out: &bytes.Buffer{},
 	}
+}
+
+func assertNothingWritten(t *testing.T, repo string) {
+	t.Helper()
+	for _, rel := range []string{".agents", ".claude", ".crisol", ".github", ".fragua"} {
+		if _, err := os.Lstat(filepath.Join(repo, rel)); err == nil {
+			t.Errorf("%s was written", rel)
+		}
+	}
+	if stray, _ := filepath.Glob(filepath.Join(repo, ".fragua-stage-*")); len(stray) != 0 {
+		t.Errorf("staging left behind: %v", stray)
+	}
+}
+
+func snapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	got := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			target, _ := os.Readlink(p)
+			got[rel] = "-> " + target
+		case d.IsDir():
+			got[rel] = "dir"
+		default:
+			got[rel] = read(t, p) + fmt.Sprintf(" %v", info.Mode().Perm())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
 
 func TestInstallVendorsSkillsTasksWorkflowAndLock(t *testing.T) {
@@ -184,9 +228,7 @@ func TestMissingCheckNameWithNoAnswerFailsBeforeWriting(t *testing.T) {
 	if err := Run(o); err == nil {
 		t.Fatal("expected an error")
 	}
-	if _, err := os.Stat(filepath.Join(repo, ".agents")); err == nil {
-		t.Error("files were written despite the failure")
-	}
+	assertNothingWritten(t, repo)
 }
 
 func TestCheckNameThatCannotBeAJobNameIsRefusedBeforeWriting(t *testing.T) {
@@ -211,9 +253,7 @@ func TestCheckNameThatCannotBeAJobNameIsRefusedBeforeWriting(t *testing.T) {
 		if !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "placeholder") {
 			t.Errorf("%q: error %q should mention %q and not a placeholder", name, err, want)
 		}
-		if _, statErr := os.Stat(filepath.Join(repo, ".agents")); statErr == nil {
-			t.Errorf("%q: files were written despite the refusal", name)
-		}
+		assertNothingWritten(t, repo)
 	}
 }
 
@@ -223,9 +263,7 @@ func TestUnknownYunqueShaWritesNothing(t *testing.T) {
 	if err := Run(opts(repo, yunque, strings.Repeat("a", 40))); err == nil {
 		t.Fatal("expected an error")
 	}
-	if _, err := os.Stat(filepath.Join(repo, ".fragua")); err == nil {
-		t.Error("lock written for an unfetchable sha")
-	}
+	assertNothingWritten(t, repo)
 }
 
 func TestRealClaudeSkillsDirIsNotReplaced(t *testing.T) {
@@ -237,6 +275,11 @@ func TestRealClaudeSkillsDirIsNotReplaced(t *testing.T) {
 	}
 	if read(t, filepath.Join(repo, ".claude/skills/mine/SKILL.md")) != "mine" {
 		t.Error("the repo's own skill was touched")
+	}
+	for _, rel := range []string{".agents", ".crisol", ".github", ".fragua"} {
+		if _, err := os.Lstat(filepath.Join(repo, rel)); err == nil {
+			t.Errorf("%s was written", rel)
+		}
 	}
 }
 
@@ -251,6 +294,134 @@ func TestYAMLScalar(t *testing.T) {
 	for in, want := range cases {
 		if got := yamlScalar(in); got != want {
 			t.Errorf("yamlScalar(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestFailureAtAnyStepLeavesThePreviousInstallUntouched(t *testing.T) {
+	oldYunque, oldSha := yunqueFixture(t)
+	newYunque := t.TempDir()
+	git(t, newYunque, "init", "-q")
+	write(t, filepath.Join(newYunque, "skills/yun-review-work/SKILL.md"), "newer review method")
+	write(t, filepath.Join(newYunque, "skills/_yun-shared/memory-convention.md"), "newer memory")
+	git(t, newYunque, "add", ".")
+	git(t, newYunque, "commit", "-qm", "newer")
+	newSha := git(t, newYunque, "rev-parse", "HEAD")
+
+	t.Cleanup(func() { rename = os.Rename })
+	for failAt := 1; ; failAt++ {
+		repo := targetRepo(t)
+		if err := Run(opts(repo, oldYunque, oldSha)); err != nil {
+			t.Fatal(err)
+		}
+		before := snapshot(t, repo)
+
+		calls := 0
+		injected := errors.New("injected")
+		rename = func(from, to string) error {
+			calls++
+			if calls == failAt {
+				return injected
+			}
+			return os.Rename(from, to)
+		}
+		o := opts(repo, newYunque, newSha)
+		o.FraguaVersion = "v10.0.0"
+		err := Run(o)
+		rename = os.Rename
+
+		if err == nil {
+			if failAt == 1 {
+				t.Fatal("the install never reached a rename")
+			}
+			if got := read(t, filepath.Join(repo, ".fragua/lock")); !strings.Contains(got, "yunque@"+newSha) {
+				t.Errorf("an uninjected install did not update the lock: %q", got)
+			}
+			return
+		}
+		if !errors.Is(err, injected) {
+			t.Fatalf("failAt %d: %v", failAt, err)
+		}
+		after := snapshot(t, repo)
+		for p, v := range before {
+			if after[p] != v {
+				t.Errorf("failAt %d: %s = %q, was %q", failAt, p, after[p], v)
+			}
+		}
+		for p := range after {
+			if _, ok := before[p]; !ok {
+				t.Errorf("failAt %d: %s was left behind", failAt, p)
+			}
+		}
+	}
+}
+
+func TestFailureOnAFreshRepoLeavesNothingBehind(t *testing.T) {
+	yunque, sha := yunqueFixture(t)
+	t.Cleanup(func() { rename = os.Rename })
+	for failAt := 1; ; failAt++ {
+		repo := targetRepo(t)
+		calls := 0
+		rename = func(from, to string) error {
+			calls++
+			if calls == failAt {
+				return errors.New("injected")
+			}
+			return os.Rename(from, to)
+		}
+		err := Run(opts(repo, yunque, sha))
+		rename = os.Rename
+		if err == nil {
+			return
+		}
+		assertNothingWritten(t, repo)
+	}
+}
+
+func TestSymlinkedParentIsRefusedBeforeWriting(t *testing.T) {
+	for _, parent := range []string{".agents", ".agents/skills", ".crisol", ".crisol/agent-workflows", ".github", ".github/workflows", ".fragua", ".claude"} {
+		yunque, sha := yunqueFixture(t)
+		repo := targetRepo(t)
+		outside := t.TempDir()
+		write(t, filepath.Join(outside, "keep"), "outside")
+		if err := os.MkdirAll(filepath.Join(repo, filepath.Dir(parent)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(repo, parent)); err != nil {
+			t.Fatal(err)
+		}
+		err := Run(opts(repo, yunque, sha))
+		if err == nil || !strings.Contains(err.Error(), filepath.Join(repo, parent)) || !strings.Contains(err.Error(), "symlink") {
+			t.Errorf("%s: error %v should name the symlink", parent, err)
+		}
+		if entries, _ := os.ReadDir(outside); len(entries) != 1 {
+			t.Errorf("%s: the install wrote through the symlink: %v", parent, entries)
+		}
+		if stray, _ := filepath.Glob(filepath.Join(repo, ".fragua-stage-*")); len(stray) != 0 {
+			t.Errorf("%s: staging left behind", parent)
+		}
+	}
+}
+
+func TestClaudeSkillsLinkElsewhereIsRefused(t *testing.T) {
+	yunque, sha := yunqueFixture(t)
+	repo := targetRepo(t)
+	if err := os.MkdirAll(filepath.Join(repo, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../elsewhere", filepath.Join(repo, ".claude/skills")); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(opts(repo, yunque, sha))
+	if err == nil || !strings.Contains(err.Error(), ".claude/skills") || !strings.Contains(err.Error(), "../elsewhere") {
+		t.Fatalf("error %v should name the link and its target", err)
+	}
+	if got, _ := os.Readlink(filepath.Join(repo, ".claude/skills")); got != "../elsewhere" {
+		t.Errorf("the link was re-pointed to %q", got)
+	}
+	for _, rel := range []string{".agents", ".crisol", ".github", ".fragua"} {
+		if _, err := os.Lstat(filepath.Join(repo, rel)); err == nil {
+			t.Errorf("%s was written", rel)
 		}
 	}
 }

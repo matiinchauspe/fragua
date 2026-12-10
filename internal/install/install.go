@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -41,14 +42,18 @@ type Options struct {
 
 var shaPattern = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 
-// Run installs everything or nothing a re-run would not repair: it validates
-// and fetches first, so a bad sha or an unreachable Yunque leaves the repo as it was.
+// Run is all or nothing: a failure at any step leaves the repo, lock included,
+// as it was.
 func Run(o Options) error {
 	if !shaPattern.MatchString(o.YunqueVersion) {
 		return fmt.Errorf("--version %q is not a Yunque commit sha", o.YunqueVersion)
 	}
 	if info, err := os.Stat(o.Repo); err != nil || !info.IsDir() {
 		return fmt.Errorf("--repo %q is not a directory", o.Repo)
+	}
+	needLink, err := checkDestinations(o.Repo)
+	if err != nil {
+		return err
 	}
 	tasks, err := listTasks(o.Assets)
 	if err != nil {
@@ -79,38 +84,50 @@ func Run(o Options) error {
 			return fmt.Errorf("yunque@%s has no skills/%s", sha, name)
 		}
 	}
-	skillsDir := filepath.Join(o.Repo, ".agents", "skills")
-	if err := checkSymlinkFree(o.Repo); err != nil {
+	stage, err := os.MkdirTemp(o.Repo, ".fragua-stage-")
+	if err != nil {
 		return err
 	}
+	defer os.RemoveAll(stage)
 
+	var entries []entry
 	for _, name := range append([]string{sharedSkills}, skills...) {
-		if err := replaceDir(filepath.Join(skillsDir, name), func(dst string) error {
-			return copyDisk(filepath.Join(yunque, "skills", name), dst)
-		}); err != nil {
+		src := filepath.Join(stage, "skills", name)
+		if err := copyDisk(filepath.Join(yunque, "skills", name), src); err != nil {
 			return err
 		}
+		entries = append(entries, entry{src, filepath.Join(o.Repo, ".agents", "skills", name)})
 	}
-	if err := linkClaudeSkills(o.Repo); err != nil {
-		return err
+	if needLink {
+		src := filepath.Join(stage, "claude-skills")
+		if err := os.Symlink(claudeSkillsTarget, src); err != nil {
+			return err
+		}
+		entries = append(entries, entry{src, filepath.Join(o.Repo, ".claude", "skills")})
 	}
-
 	for _, task := range tasks {
-		taskDir := filepath.Join(o.Repo, ".crisol", "agent-workflows", task)
-		// Wiped first so a file the task dropped does not linger in the repo.
-		if err := replaceDir(taskDir, func(dst string) error {
-			return copyTaskCode(o.Assets, path.Join("tasks", task), dst)
-		}); err != nil {
+		code := filepath.Join(stage, "tasks", task)
+		if err := os.MkdirAll(code, 0o755); err != nil {
 			return err
 		}
-		wf := filepath.Join(o.Repo, ".github", "workflows", "agent-"+task+".yml")
+		if err := copyTaskCode(o.Assets, path.Join("tasks", task), code); err != nil {
+			return err
+		}
+		wf := filepath.Join(stage, "workflows", task+".yml")
 		if err := writeFile(wf, workflows[task], 0o644); err != nil {
 			return err
 		}
+		entries = append(entries,
+			entry{code, filepath.Join(o.Repo, ".crisol", "agent-workflows", task)},
+			entry{wf, filepath.Join(o.Repo, ".github", "workflows", "agent-"+task+".yml")})
 	}
+	lockSrc := filepath.Join(stage, "lock")
+	if err := writeFile(lockSrc, []byte(renderLock(sha, o.FraguaVersion, skills, tasks)), 0o644); err != nil {
+		return err
+	}
+	entries = append(entries, entry{lockSrc, filepath.Join(o.Repo, ".fragua", "lock")})
 
-	lock := renderLock(sha, o.FraguaVersion, skills, tasks)
-	if err := writeFile(filepath.Join(o.Repo, ".fragua", "lock"), []byte(lock), 0o644); err != nil {
+	if err := commit(entries, stage); err != nil {
 		return err
 	}
 	fmt.Fprintf(o.Out, "installed %s at yunque@%s into %s\n", strings.Join(tasks, ", "), sha, o.Repo)
@@ -182,8 +199,8 @@ func resolveCheckName(o Options) (string, error) {
 var plainYAML = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9 _.-]*$`)
 var yamlWords = map[string]bool{"true": true, "false": true, "null": true, "yes": true, "no": true, "on": true, "off": true}
 
-// yamlScalar leaves a plain name bare so the workflow reads as a hand-written
-// one, and JSON-quotes anything YAML could misread (a colon, a leading `#`, `on`).
+// yamlScalar quotes anything YAML would misread (a colon, a leading #,
+// on/off/yes); plain names stay bare.
 func yamlScalar(s string) string {
 	if plainYAML.MatchString(s) && !yamlWords[strings.ToLower(s)] {
 		return s
@@ -250,44 +267,96 @@ func fetchYunque(source, sha string) (dir, full string, cleanup func(), err erro
 	return dir, full, cleanup, nil
 }
 
-// checkSymlinkFree refuses before any write: replacing a real .claude/skills
-// would delete the repo's own skills.
-func checkSymlinkFree(repo string) error {
+const claudeSkillsTarget = "../.agents/skills"
+
+// checkDestinations refuses before any write: a symlinked parent sends deletes
+// and writes outside the repo, and a .claude/skills the repo owns would be
+// hidden or deleted.
+func checkDestinations(repo string) (needLink bool, err error) {
+	for _, rel := range []string{".agents", ".agents/skills", ".claude", ".crisol", ".crisol/agent-workflows", ".fragua", ".github", ".github/workflows"} {
+		p := filepath.Join(repo, rel)
+		info, err := os.Lstat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("%s is a symlink; the install would write through it, so replace it with a real directory", p)
+		}
+	}
 	link := filepath.Join(repo, ".claude", "skills")
 	info, err := os.Lstat(link)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return true, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if info.Mode()&os.ModeSymlink == 0 {
-		return fmt.Errorf("%s exists and is not a symlink; move it so the vendored skills can be found", link)
+		return false, fmt.Errorf("%s exists and is not a symlink; move it so the vendored skills can be found", link)
+	}
+	if got, err := os.Readlink(link); err != nil || got != claudeSkillsTarget {
+		return false, fmt.Errorf("%s is a symlink to %q, not %q; remove it so the vendored skills can be found", link, got, claudeSkillsTarget)
+	}
+	return false, nil
+}
+
+type entry struct{ src, dst string }
+
+// rename is a variable so a test can fail one step of the commit.
+var rename = os.Rename
+
+// The stage sits in the repo because rename cannot cross filesystems.
+func commit(entries []entry, stage string) (err error) {
+	var undo []func() error
+	defer func() {
+		if err == nil {
+			return
+		}
+		for i := len(undo) - 1; i >= 0; i-- {
+			if uerr := undo[i](); uerr != nil {
+				err = errors.Join(err, fmt.Errorf("rollback: %w", uerr))
+			}
+		}
+	}()
+	for i, e := range entries {
+		created, err := mkdirParents(filepath.Dir(e.dst))
+		if created != "" {
+			undo = append(undo, func() error { return os.RemoveAll(created) })
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := os.Lstat(e.dst); err == nil {
+			parked := filepath.Join(stage, "previous", strconv.Itoa(i))
+			if err := os.MkdirAll(filepath.Dir(parked), 0o755); err != nil {
+				return err
+			}
+			if err := rename(e.dst, parked); err != nil {
+				return err
+			}
+			undo = append(undo, func() error { return os.Rename(parked, e.dst) })
+		}
+		if err := rename(e.src, e.dst); err != nil {
+			return err
+		}
+		undo = append(undo, func() error { return os.RemoveAll(e.dst) })
 	}
 	return nil
 }
 
-func linkClaudeSkills(repo string) error {
-	link := filepath.Join(repo, ".claude", "skills")
-	const target = "../.agents/skills"
-	if got, err := os.Readlink(link); err == nil && got == target {
-		return nil
+// mkdirParents returns the topmost directory it had to create, so a rollback
+// removes what the install added and nothing else.
+func mkdirParents(dir string) (created string, err error) {
+	for p := dir; ; p = filepath.Dir(p) {
+		if _, err := os.Lstat(p); err == nil || filepath.Dir(p) == p {
+			break
+		}
+		created = p
 	}
-	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
-		return err
-	}
-	os.Remove(link)
-	return os.Symlink(target, link)
-}
-
-func replaceDir(dst string, fill func(dst string) error) error {
-	if err := os.RemoveAll(dst); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return err
-	}
-	return fill(dst)
+	return created, os.MkdirAll(dir, 0o755)
 }
 
 func writeFile(p string, data []byte, mode os.FileMode) error {
