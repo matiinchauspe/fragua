@@ -101,7 +101,8 @@ jobs:
           done
 
       - name: Prefetch the review inputs
-        # The agent step gets no GitHub token, so everything it reads is fetched here.
+        # The agent step has no GitHub token and shares a VM with the App key, so it reads only
+        # the PR body and text from authors who could already push a workflow that reads the key.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -109,6 +110,7 @@ jobs:
           inputs="$RUNNER_TEMP/review-inputs"
           mkdir -p "$inputs"
           or_none() { grep -q "[^[:space:]]" "$1" || printf '%s\n' "$2" > "$1"; }
+          collab='def collab: . == "OWNER" or . == "MEMBER" or . == "COLLABORATOR";'
 
           git diff --no-color "origin/$BASE_REF...$HEAD_SHA" > "$inputs/diff.patch"
           or_none "$inputs/diff.patch" "the pull request changes nothing"
@@ -118,14 +120,19 @@ jobs:
 
           ticket=$(grep -oiE '\b(closes|fixes|resolves) #[0-9]+' "$inputs/pr-body.md" | head -n1 | grep -oE '[0-9]+' || true)
           if [ -n "$ticket" ]; then
-            gh issue view "$ticket" --json title,body --jq '"# \(.title)\n\n\(.body)"' > "$inputs/ticket.md" \
-              || printf 'ticket #%s could not be read; no spec available\n' "$ticket" > "$inputs/ticket.md"
+            if issue=$(gh api "repos/$GH_REPO/issues/$ticket" 2>/dev/null); then
+              printf '%s' "$issue" | jq -r "$collab"'
+                if (.author_association | collab) then "# \(.title)\n\n\(.body // "")"
+                else "ticket #'"$ticket"' omitted: opened by a non-collaborator; judge the change against the PR body" end' > "$inputs/ticket.md"
+            else
+              printf 'ticket #%s could not be read; no spec available\n' "$ticket" > "$inputs/ticket.md"
+            fi
           else
             echo "no spec available" > "$inputs/ticket.md"
           fi
 
           gh api --paginate "repos/$GH_REPO/issues/$PR_NUMBER/comments" \
-            --jq '.[] | "### \(.user.login)\n\n\(.body)\n"' > "$inputs/comments.md"
+            --jq "$collab"'.[] | select(.author_association | collab) | "### \(.user.login)\n\n\(.body)\n"' > "$inputs/comments.md"
           or_none "$inputs/comments.md" "no comments"
 
           # shellcheck disable=SC2016 # the $-names below are GraphQL variables
@@ -133,16 +140,20 @@ jobs:
             query($owner: String!, $name: String!, $number: Int!) {
               repository(owner: $owner, name: $name) {
                 pullRequest(number: $number) {
-                  reviews(first: 100) { nodes { author { login } state body } }
+                  reviews(first: 100) { nodes { author { login } authorAssociation state body } }
                   reviewThreads(first: 100) {
-                    nodes { path line isResolved comments(first: 50) { nodes { author { login } body } } }
+                    nodes { path line isResolved comments(first: 50) { nodes { author { login } authorAssociation body } } }
                   }
                 }
               }
-            }' --jq '.data.repository.pullRequest
-              | ([.reviews.nodes[] | select(.body != "") | "### Review by \(.author.login // "ghost") (\(.state))\n\n\(.body)\n"]
-                + [.reviewThreads.nodes[] | "### Thread on \(.path):\(.line // "outdated")\(if .isResolved then " (resolved)" else "" end)\n\n"
-                  + ([.comments.nodes[] | "**\(.author.login // "ghost")**: \(.body)"] | join("\n\n")) + "\n"])
+            }' --jq "$collab"'.data.repository.pullRequest
+              | ([.reviews.nodes[] | select(.body != "" and (.authorAssociation | collab)) | "### Review by \(.author.login // "ghost") (\(.state))\n\n\(.body)\n"]
+                + [.reviewThreads.nodes[]
+                  | . as $t
+                  | [.comments.nodes[] | select(.authorAssociation | collab)]
+                  | select(length > 0)
+                  | "### Thread on \($t.path):\($t.line // "outdated")\(if $t.isResolved then " (resolved)" else "" end)\n\n"
+                    + ([.[] | "**\(.author.login // "ghost")**: \(.body)"] | join("\n\n")) + "\n"])
               | join("\n")' > "$inputs/review-threads.md"
           or_none "$inputs/review-threads.md" "no reviews or review threads"
 
