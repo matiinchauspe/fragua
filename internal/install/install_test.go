@@ -235,7 +235,6 @@ func TestMissingCheckNameWithNoAnswerFailsBeforeWriting(t *testing.T) {
 
 func TestCheckNameThatCannotBeAJobNameIsRefusedBeforeWriting(t *testing.T) {
 	cases := map[string]string{
-		"CI / build":        "job name",
 		"a\x00b":            "control character",
 		"two\nlines":        "control character",
 		"tab\there":         "control character",
@@ -256,6 +255,26 @@ func TestCheckNameThatCannotBeAJobNameIsRefusedBeforeWriting(t *testing.T) {
 			t.Errorf("%q: error %q should mention %q and not a placeholder", name, err, want)
 		}
 		assertNothingWritten(t, repo)
+	}
+}
+
+func TestCheckNameWithSlashInstallsAndWarnsAboutBothReadings(t *testing.T) {
+	yunque, sha := yunqueFixture(t)
+	repo := targetRepo(t)
+	o := opts(repo, yunque, sha)
+	o.CheckName = "caller / called"
+	out := &bytes.Buffer{}
+	o.Out = out
+	if err := Run(o); err != nil {
+		t.Fatal(err)
+	}
+	if wf := read(t, filepath.Join(repo, ".github/workflows/agent-review.yml")); !strings.Contains(wf, "\n      CHECK_NAME: \"caller / called\"\n") {
+		t.Error("name not written")
+	}
+	for _, want := range []string{"warning", "Workflow / job", "caller / called"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("warning %q should mention %q", out.String(), want)
+		}
 	}
 }
 

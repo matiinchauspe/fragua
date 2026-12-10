@@ -202,7 +202,7 @@ func listTasks(assets fs.FS) ([]string, error) {
 func resolveCheckName(o Options) (string, error) {
 	name := strings.TrimSpace(o.CheckName)
 	if name == "" && o.In != nil {
-		fmt.Fprint(o.Out, "Job name of the PR check the review waits on, as the check-runs API reports it (e.g. build; not the \"Workflow / job\" name GitHub's checks list shows): ")
+		fmt.Fprint(o.Out, "Name of the PR check run the review waits on, as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)); not the \"Workflow / job\" name GitHub's checks list shows: ")
 		line, err := bufio.NewReader(o.In).ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return "", err
@@ -223,7 +223,7 @@ func resolveCheckName(o Options) (string, error) {
 		}
 	}
 	if strings.Contains(name, " / ") {
-		return "", fmt.Errorf("--check-name %q looks like the \"Workflow / job\" name GitHub's checks list shows; the review matches the job name alone (the part after \" / \")", name)
+		fmt.Fprintf(o.Out, "warning: --check-name %q contains \" / \". If it is the \"Workflow / job\" name GitHub's checks list shows, give the job name alone; if the job is in a reusable workflow, \"caller / called\" is what the API reports and is right. The review lists the check runs it finds when the name matches none.\n", name)
 	}
 	return name, nil
 }

@@ -85,31 +85,53 @@ jobs:
       - name: Refuse a red PR, wait for a pending one
         env:
           GH_TOKEN: ${{ github.token }}
-          WAIT_MINUTES: "15"
+          WAIT_SECONDS: "900"
+          GRACE_SECONDS: "180"
+          POLL_SECONDS: "20"
         run: |
           set -euo pipefail
           reason() { printf '%s\n' "$1" > "$RUNNER_TEMP/failure_reason.txt"; }
-          deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
-          # `gh pr checks --watch` would also wait on this workflow's own check,
-          # which is pending until it ends.
+          start=$(date +%s)
+          deadline=$(( start + WAIT_SECONDS ))
+          # A check run exists only once its job starts, so CI still queued looks like a wrong
+          # name. Another check completing at the sha shows CI is running; the grace covers a
+          # repo with no other check. A skipped one shows nothing: the label this run adds starts
+          # a run of this workflow that skips at once.
+          grace_end=$(( start + GRACE_SECONDS ))
+          # This run's own check run is excluded: it stays pending until the run ends, so a
+          # same-named job would make the poll wait on itself.
           while :; do
-            conclusion=$(gh api -X GET "repos/$GH_REPO/commits/$HEAD_SHA/check-runs" \
-              -f check_name="$CHECK_NAME" --jq '[.check_runs[]] | sort_by(.id) | last | if . == null then "none" elif .status != "completed" then "pending" else .conclusion end')
+            state=$(gh api --paginate "repos/$GH_REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | {name, status, conclusion, id, details_url}' | jq -sr --arg name "$CHECK_NAME" --arg run "$GITHUB_RUN_ID" '
+                map(select(((.details_url // "") | contains("/actions/runs/" + $run + "/")) | not)) as $runs
+                | ([$runs[] | select(.name == $name)] | sort_by(.id) | last) as $c
+                | (if $c == null then "none" elif $c.status != "completed" then "pending" else $c.conclusion end),
+                  ([$runs[] | select(.status == "completed" and .conclusion != "skipped")] | length),
+                  ([$runs[].name | gsub("[\\x00-\\x1f]"; " ")] | unique | join(", "))')
+            # The command substitution drops the trailing newline, so an empty last line (no
+            # names) makes the final read hit EOF and return 1.
+            { IFS= read -r conclusion; IFS= read -r completed; IFS= read -r names; } <<< "$state" || true
             case "$conclusion" in
               success) echo "'$CHECK_NAME' is green at $HEAD_SHA"; break ;;
-              none|pending) ;;
+              pending) ;;
+              none)
+                if [ "$completed" -gt 0 ] || [ "$(date +%s)" -ge "$grace_end" ]; then
+                  reason "no check run is named \`${CHECK_NAME}\` at \`${HEAD_SHA}\`; the check runs there are: ${names:-none}"
+                  echo "::error::no check run named '$CHECK_NAME' at $HEAD_SHA; the check runs there are: ${names:-none}"
+                  exit 1
+                fi ;;
               *)
-                reason "\`checks\` is red at \`${HEAD_SHA}\`; fix it and re-add \`agent:review\`"
+                reason "\`${CHECK_NAME}\` is red at \`${HEAD_SHA}\`; fix it and re-add \`agent:review\`"
                 echo "::error::'$CHECK_NAME' is $conclusion at $HEAD_SHA"
                 exit 1 ;;
             esac
             if [ "$(date +%s)" -ge "$deadline" ]; then
-              reason "checks did not finish within ${WAIT_MINUTES} minutes at \`${HEAD_SHA}\`; re-add \`agent:review\` once they have"
+              reason "\`${CHECK_NAME}\` did not finish within $(( WAIT_SECONDS / 60 )) minutes at \`${HEAD_SHA}\`; re-add \`agent:review\` once it has"
               echo "::error::'$CHECK_NAME' still $conclusion at $HEAD_SHA"
               exit 1
             fi
             echo "'$CHECK_NAME' is $conclusion; waiting"
-            sleep 20
+            sleep "$POLL_SECONDS"
           done
 
       - name: Prefetch the review inputs

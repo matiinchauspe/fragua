@@ -13,9 +13,9 @@ import (
 
 const defaultYunqueSource = "https://github.com/matiinchauspe/yunque.git"
 
-const usage = `usage: fragua install --repo <path> --version <yunque-sha> [--check-name <job-name>] [--yunque <url-or-path>]
+const usage = `usage: fragua install --repo <path> --version <yunque-sha> [--check-name <check-run-name>] [--yunque <url-or-path>]
 
---check-name is the job name as the check-runs API reports it (e.g. build), not the "Workflow / job" name GitHub's checks list shows`
+--check-name is the check run name as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the "Workflow / job" name GitHub's checks list shows`
 
 func Run(args []string, version string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] != "install" {
@@ -25,7 +25,7 @@ func Run(args []string, version string, in io.Reader, out, errOut io.Writer) err
 	fs.SetOutput(errOut)
 	repo := fs.String("repo", "", "target repo to install the factory into")
 	sha := fs.String("version", "", "Yunque sha the skills are vendored from")
-	check := fs.String("check-name", "", "job name of the repo's required PR check, as the check-runs API reports it (e.g. build), not the \"Workflow / job\" name GitHub's checks list shows; asked for when missing")
+	check := fs.String("check-name", "", "check run name of the repo's required PR check, as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the \"Workflow / job\" name GitHub's checks list shows; asked for when missing")
 	source := fs.String("yunque", defaultYunqueSource, "where the Yunque repo is cloned from")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
