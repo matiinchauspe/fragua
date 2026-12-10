@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // Conversational skills are never listed: the factory runs unattended, so they
@@ -152,7 +153,7 @@ func listTasks(assets fs.FS) ([]string, error) {
 func resolveCheckName(o Options) (string, error) {
 	name := strings.TrimSpace(o.CheckName)
 	if name == "" && o.In != nil {
-		fmt.Fprint(o.Out, "Name of the PR check the review waits on (as GitHub shows it): ")
+		fmt.Fprint(o.Out, "Job name of the PR check the review waits on, as the check-runs API reports it (e.g. build; not the \"Workflow / job\" name GitHub's checks list shows): ")
 		line, err := bufio.NewReader(o.In).ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return "", err
@@ -162,8 +163,18 @@ func resolveCheckName(o Options) (string, error) {
 	if name == "" {
 		return "", errors.New("--check-name is required: the workflow refuses a PR whose check is red")
 	}
-	if strings.ContainsAny(name, "\r\n") {
-		return "", errors.New("--check-name must be one line")
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("--check-name %q contains a control character; give the job name on one line", name)
+		}
+	}
+	for _, token := range []string{"@@", "${{"} {
+		if strings.Contains(name, token) {
+			return "", fmt.Errorf("--check-name %q contains %q, which the workflow template reserves; give the job name as the check-runs API reports it", name, token)
+		}
+	}
+	if strings.Contains(name, " / ") {
+		return "", fmt.Errorf("--check-name %q looks like the \"Workflow / job\" name GitHub's checks list shows; the review matches the job name alone (the part after \" / \")", name)
 	}
 	return name, nil
 }

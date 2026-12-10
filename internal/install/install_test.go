@@ -166,12 +166,12 @@ func TestMissingCheckNameIsAskedFor(t *testing.T) {
 	repo := targetRepo(t)
 	o := opts(repo, yunque, sha)
 	o.CheckName = ""
-	o.In = strings.NewReader("CI / build\n")
+	o.In = strings.NewReader("build\n")
 	if err := Run(o); err != nil {
 		t.Fatal(err)
 	}
-	if wf := read(t, filepath.Join(repo, ".github/workflows/agent-review.yml")); !strings.Contains(wf, `CHECK_NAME: "CI / build"`) {
-		t.Error("asked name not written, quoted")
+	if wf := read(t, filepath.Join(repo, ".github/workflows/agent-review.yml")); !strings.Contains(wf, "\n      CHECK_NAME: build\n") {
+		t.Error("asked name not written")
 	}
 }
 
@@ -186,6 +186,34 @@ func TestMissingCheckNameWithNoAnswerFailsBeforeWriting(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(repo, ".agents")); err == nil {
 		t.Error("files were written despite the failure")
+	}
+}
+
+func TestCheckNameThatCannotBeAJobNameIsRefusedBeforeWriting(t *testing.T) {
+	cases := map[string]string{
+		"CI / build":        "job name",
+		"a\x00b":            "control character",
+		"two\nlines":        "control character",
+		"tab\there":         "control character",
+		"x@@CRISOL@@":       "@@",
+		"${{ github.sha }}": "${{",
+	}
+	for name, want := range cases {
+		yunque, sha := yunqueFixture(t)
+		repo := targetRepo(t)
+		o := opts(repo, yunque, sha)
+		o.CheckName = name
+		err := Run(o)
+		if err == nil {
+			t.Errorf("%q: expected an error", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "placeholder") {
+			t.Errorf("%q: error %q should mention %q and not a placeholder", name, err, want)
+		}
+		if _, statErr := os.Stat(filepath.Join(repo, ".agents")); statErr == nil {
+			t.Errorf("%q: files were written despite the refusal", name)
+		}
 	}
 }
 
@@ -215,7 +243,7 @@ func TestRealClaudeSkillsDirIsNotReplaced(t *testing.T) {
 func TestYAMLScalar(t *testing.T) {
 	cases := map[string]string{
 		"Test and typecheck": "Test and typecheck",
-		"CI / build":         `"CI / build"`,
+		"build / x":          `"build / x"`,
 		"on":                 `"on"`,
 		"a: b":               `"a: b"`,
 		"#x":                 `"#x"`,
