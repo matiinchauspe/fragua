@@ -60,6 +60,8 @@ func targetRepo(t *testing.T) string {
 	repo := t.TempDir()
 	write(t, filepath.Join(repo, "package.json"), `{"name":"target"}`)
 	write(t, filepath.Join(repo, "tsconfig.json"), `{"compilerOptions":{}}`)
+	write(t, filepath.Join(repo, ".crisol/config.toml"), "gates = [\"bun run test\"]\n")
+	write(t, filepath.Join(repo, "bun.lock"), "")
 	return repo
 }
 
@@ -73,7 +75,7 @@ func opts(repo, yunque, sha string) Options {
 
 func assertNothingWritten(t *testing.T, repo string) {
 	t.Helper()
-	for _, rel := range []string{".agents", ".claude", ".crisol", ".github", ".fragua"} {
+	for _, rel := range []string{".agents", ".claude", ".crisol/agent-workflows", ".github", ".fragua"} {
 		if _, err := os.Lstat(filepath.Join(repo, rel)); err == nil {
 			t.Errorf("%s was written", rel)
 		}
@@ -276,7 +278,7 @@ func TestRealClaudeSkillsDirIsNotReplaced(t *testing.T) {
 	if read(t, filepath.Join(repo, ".claude/skills/mine/SKILL.md")) != "mine" {
 		t.Error("the repo's own skill was touched")
 	}
-	for _, rel := range []string{".agents", ".crisol", ".github", ".fragua"} {
+	for _, rel := range []string{".agents", ".crisol/agent-workflows", ".github", ".fragua"} {
 		if _, err := os.Lstat(filepath.Join(repo, rel)); err == nil {
 			t.Errorf("%s was written", rel)
 		}
@@ -387,6 +389,9 @@ func TestSymlinkedParentIsRefusedBeforeWriting(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(repo, filepath.Dir(parent)), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.RemoveAll(filepath.Join(repo, parent)); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Symlink(outside, filepath.Join(repo, parent)); err != nil {
 			t.Fatal(err)
 		}
@@ -419,9 +424,132 @@ func TestClaudeSkillsLinkElsewhereIsRefused(t *testing.T) {
 	if got, _ := os.Readlink(filepath.Join(repo, ".claude/skills")); got != "../elsewhere" {
 		t.Errorf("the link was re-pointed to %q", got)
 	}
-	for _, rel := range []string{".agents", ".crisol", ".github", ".fragua"} {
+	for _, rel := range []string{".agents", ".crisol/agent-workflows", ".github", ".fragua"} {
 		if _, err := os.Lstat(filepath.Join(repo, rel)); err == nil {
 			t.Errorf("%s was written", rel)
 		}
 	}
+}
+
+func TestRepoWithoutAGateIsRefusedBeforeWriting(t *testing.T) {
+	cases := map[string]func(t *testing.T, repo string){
+		"no config file": func(t *testing.T, repo string) {
+			if err := os.Remove(filepath.Join(repo, ".crisol/config.toml")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"no gates key": func(t *testing.T, repo string) {
+			write(t, filepath.Join(repo, ".crisol/config.toml"), "[run]\nmodel = \"x\"\n")
+		},
+		"empty gates": func(t *testing.T, repo string) { write(t, filepath.Join(repo, ".crisol/config.toml"), "gates = []\n") },
+		"empty across lines": func(t *testing.T, repo string) {
+			write(t, filepath.Join(repo, ".crisol/config.toml"), "gates = [\n  # none yet\n]\n")
+		},
+		"gates in a table": func(t *testing.T, repo string) {
+			write(t, filepath.Join(repo, ".crisol/config.toml"), "[run]\ngates = [\"bun run test\"]\n")
+		},
+		"commented out": func(t *testing.T, repo string) {
+			write(t, filepath.Join(repo, ".crisol/config.toml"), "# gates = [\"bun run test\"]\n")
+		},
+		"blank command": func(t *testing.T, repo string) {
+			write(t, filepath.Join(repo, ".crisol/config.toml"), "gates = [\"\"]\n")
+		},
+	}
+	for name, setup := range cases {
+		yunque, sha := yunqueFixture(t)
+		repo := targetRepo(t)
+		setup(t, repo)
+		err := Run(opts(repo, yunque, sha))
+		if err == nil || !strings.Contains(err.Error(), "Gate") || !strings.Contains(err.Error(), "unverified") {
+			t.Errorf("%s: error %v should say that without Gates the review would push unverified fixes", name, err)
+		}
+		assertNothingWritten(t, repo)
+	}
+}
+
+func TestGatesDeclaredInAnyTOMLShapeAreAccepted(t *testing.T) {
+	configs := map[string]string{
+		"one line":                         "gates = [\"bun run test\"]\n",
+		"several lines":                    "gates = [\n  \"bun run typecheck\", # types\n  \"bun run test\",\n]\n",
+		"literal string":                   "gates = ['bun run test']\n",
+		"after another key's nested array": "foo = [\n  [\"a\"],\n]\ngates = [\"bun run test\"]\n",
+		"after a comment":                  "# Gates\nname = \"x\"\ngates=[\"a ] b\"]\n",
+	}
+	for name, config := range configs {
+		yunque, sha := yunqueFixture(t)
+		repo := targetRepo(t)
+		write(t, filepath.Join(repo, ".crisol/config.toml"), config)
+		if err := Run(opts(repo, yunque, sha)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestNoBunLockfileIsWarnedAboutAndNotRefused(t *testing.T) {
+	for _, lock := range []string{"bun.lock", "bun.lockb"} {
+		yunque, sha := yunqueFixture(t)
+		repo := targetRepo(t)
+		os.Remove(filepath.Join(repo, "bun.lock"))
+		write(t, filepath.Join(repo, lock), "")
+		o := opts(repo, yunque, sha)
+		if err := Run(o); err != nil {
+			t.Fatal(err)
+		}
+		if out := o.Out.(*bytes.Buffer).String(); strings.Contains(out, "lockfile") {
+			t.Errorf("%s: warned about a lockfile the repo has: %q", lock, out)
+		}
+	}
+
+	yunque, sha := yunqueFixture(t)
+	repo := targetRepo(t)
+	os.Remove(filepath.Join(repo, "bun.lock"))
+	o := opts(repo, yunque, sha)
+	if err := Run(o); err != nil {
+		t.Fatalf("a repo with no lockfile must still install: %v", err)
+	}
+	out := o.Out.(*bytes.Buffer).String()
+	for _, want := range []string{"bun.lock", "bun install --frozen-lockfile", "keeps no fix"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("warning should mention %q, got %q", want, out)
+		}
+	}
+}
+
+func TestInstallNamesTheSetupTheWorkflowNeeds(t *testing.T) {
+	yunque, sha := yunqueFixture(t)
+	repo := targetRepo(t)
+	o := opts(repo, yunque, sha)
+	if err := Run(o); err != nil {
+		t.Fatal(err)
+	}
+	out := o.Out.(*bytes.Buffer).String()
+	for _, want := range []string{"fragua-bot", "FACTORY_APP_ID", "FACTORY_APP_PRIVATE_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "agent:review"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output should name %q, got %q", want, out)
+		}
+	}
+}
+
+func TestSetupIsNotPrintedWhenTheInstallFails(t *testing.T) {
+	yunque, sha := yunqueFixture(t)
+	repo := targetRepo(t)
+	write(t, filepath.Join(repo, ".crisol/config.toml"), "gates = []\n")
+	o := opts(repo, yunque, sha)
+	if err := Run(o); err == nil {
+		t.Fatal("expected an error")
+	}
+	if out := o.Out.(*bytes.Buffer).String(); strings.Contains(out, "FACTORY_APP_ID") {
+		t.Errorf("a failed install listed its setup: %q", out)
+	}
+}
+
+func TestUnparseableConfigIsRefusedBeforeWriting(t *testing.T) {
+	yunque, sha := yunqueFixture(t)
+	repo := targetRepo(t)
+	write(t, filepath.Join(repo, ".crisol/config.toml"), "gates = [\"bun run test\"\n")
+	err := Run(opts(repo, yunque, sha))
+	if err == nil || !strings.Contains(err.Error(), ".crisol/config.toml") {
+		t.Fatalf("error %v should name the config", err)
+	}
+	assertNothingWritten(t, repo)
 }

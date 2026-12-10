@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/BurntSushi/toml"
 )
 
 // Conversational skills are never listed: the factory runs unattended, so they
@@ -53,6 +55,9 @@ func Run(o Options) error {
 	}
 	needLink, err := checkDestinations(o.Repo)
 	if err != nil {
+		return err
+	}
+	if err := checkGates(o.Repo); err != nil {
 		return err
 	}
 	tasks, err := listTasks(o.Assets)
@@ -131,7 +136,34 @@ func Run(o Options) error {
 		return err
 	}
 	fmt.Fprintf(o.Out, "installed %s at yunque@%s into %s\n", strings.Join(tasks, ", "), sha, o.Repo)
+	if !hasBunLockfile(o.Repo) {
+		fmt.Fprint(o.Out, noLockfileWarning)
+	}
+	fmt.Fprint(o.Out, setupNeeded)
 	return nil
+}
+
+const noLockfileWarning = `
+warning: no bun.lock or bun.lockb in the repo. The review replays each fix in a
+clean tree after "bun install --frozen-lockfile", which fails without a lockfile,
+so a Run that does not converge keeps no fix. Commit a Bun lockfile to enable it.
+`
+
+const setupNeeded = `
+Before the first run, the repo needs:
+  - the GitHub App "fragua-bot", installed on it (the workflow looks it up by that slug)
+  - secrets FACTORY_APP_ID and FACTORY_APP_PRIVATE_KEY, from that App
+  - secret CLAUDE_CODE_OAUTH_TOKEN
+  - the label agent:review (nothing else can create the label that starts a run)
+`
+
+func hasBunLockfile(repo string) bool {
+	for _, name := range []string{"bun.lock", "bun.lockb"} {
+		if _, err := os.Stat(filepath.Join(repo, name)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func skillNames(tasks []string) []string {
@@ -301,6 +333,29 @@ func checkDestinations(repo string) (needLink bool, err error) {
 		return false, fmt.Errorf("%s is a symlink to %q, not %q; remove it so the vendored skills can be found", link, got, claudeSkillsTarget)
 	}
 	return false, nil
+}
+
+func checkGates(repo string) error {
+	config := filepath.Join(repo, ".crisol", "config.toml")
+	data, err := os.ReadFile(config)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s is missing: without Gates the review would push unverified fixes; declare the commands that prove a change in `gates = [...]`", config)
+	}
+	if err != nil {
+		return err
+	}
+	var parsed struct {
+		Gates []string `toml:"gates"`
+	}
+	if _, err := toml.Decode(string(data), &parsed); err != nil {
+		return fmt.Errorf("%s: %w", config, err)
+	}
+	for _, gate := range parsed.Gates {
+		if strings.TrimSpace(gate) != "" {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s declares no Gate: without Gates the review would push unverified fixes; declare the commands that prove a change in `gates = [...]`", config)
 }
 
 type entry struct{ src, dst string }
