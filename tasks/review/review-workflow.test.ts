@@ -70,6 +70,14 @@ describe("the review workflow", () => {
     expect(step(poll)).toContain('run: bun "$BASE_DIR/.crisol/agent-workflows/review/check-poll.ts"');
   });
 
+  test("the prefetch runs its entry from the base checkout, in the PR checkout, and holds no logic of its own", () => {
+    const prefetch = step("Prefetch the review inputs");
+    expect(prefetch).toContain("working-directory: pr");
+    expect(prefetch).toContain('run: bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"');
+    const names = [...text.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+    expect(names.indexOf("Prefetch the review inputs")).toBeGreaterThan(names.indexOf("Set up Bun"));
+  });
+
   describe("Require an installed base", () => {
     let root: string;
     let base: string;

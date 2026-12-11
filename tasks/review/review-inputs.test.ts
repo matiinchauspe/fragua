@@ -3,24 +3,8 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-const WORKFLOW = path.join(import.meta.dir, "..", "..", "workflows", "review.yml");
+const ENTRY = path.join(import.meta.dir, "review-inputs.ts");
 
-// The step is the code under test, so it is cut out of the workflow as written rather than
-// copied into a script a later edit of the workflow could leave behind.
-function prefetchStep(): string {
-  const lines = readFileSync(WORKFLOW, "utf8").split("\n");
-  const start = lines.findIndex((l) => l.trim() === "- name: Prefetch the review inputs");
-  const end = lines.findIndex((l, i) => i > start && /^ {6}- name:/.test(l));
-  const body = lines.slice(start, end);
-  const run = body.findIndex((l) => l.trim() === "run: |");
-  if (start < 0 || run < 0) throw new Error("the Prefetch step was not found in workflows/review.yml");
-  return body
-    .slice(run + 1)
-    .map((l) => l.slice(10))
-    .join("\n");
-}
-
-// Runs the step's own --jq, the part under test; a login absent from perms.json fails like GitHub's 404.
 const FAKE_GH = `#!/usr/bin/env bash
 set -euo pipefail
 jq_expr=""
@@ -65,7 +49,7 @@ function prefetch(prBody: string, prAuthor = "writer") {
   writeFileSync(path.join(bin, "git"), FAKE_GIT);
   chmodSync(path.join(bin, "gh"), 0o755);
   chmodSync(path.join(bin, "git"), 0o755);
-  const proc = Bun.spawnSync(["bash", "-c", prefetchStep()], {
+  const proc = Bun.spawnSync(["bun", ENTRY], {
     stdout: "pipe",
     stderr: "pipe",
     env: {
@@ -212,6 +196,16 @@ describe("review inputs", () => {
     expect(comments).toContain("from a writer");
     expect(comments).not.toContain("FAILED LOOKUP");
     expect(prBody).toContain("omitted");
+  });
+
+  test("a login that is not a safe name is skipped without a lookup", () => {
+    permissions({ "dependabot[bot]": "write", writer: "write" });
+    write("comments.json", [comment("dependabot[bot]", "FROM A BOT"), comment("writer", "from a writer")]);
+
+    const { comments, lookups } = prefetch("body");
+
+    expect(comments).not.toContain("FROM A BOT");
+    expect(lookups).toEqual(["writer"]);
   });
 
   test("each distinct author is looked up once", () => {

@@ -140,7 +140,7 @@ func TestInstallVendorsSkillsTasksWorkflowAndLock(t *testing.T) {
 	}
 
 	taskDir := filepath.Join(repo, ".crisol/agent-workflows/review")
-	for _, f := range []string{"review.ts", "check-poll.ts", "prompt.md", "push-fixes.sh"} {
+	for _, f := range []string{"review.ts", "check-poll.ts", "review-inputs.ts", "writers.ts", "prompt.md", "push-fixes.sh"} {
 		if _, err := os.Stat(filepath.Join(taskDir, f)); err != nil {
 			t.Errorf("task code %s missing: %v", f, err)
 		}
