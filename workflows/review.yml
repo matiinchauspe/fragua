@@ -111,6 +111,7 @@ jobs:
       - name: Set up Bun
         # No step starts a Bun entry in `pr`: Bun would load the PR's bunfig.toml and .env, and a
         # preload that needs node_modules or app env would crash the entry before it writes a reason.
+        # review.ts does start Crisol in `pr`: the pinned build skips that autoload.
         id: bun
         uses: oven-sh/setup-bun@v2
         with:

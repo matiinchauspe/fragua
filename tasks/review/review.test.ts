@@ -12,6 +12,10 @@ const YUNQUE_SHA = "b609606a2373e5ff2b2334ba45a64a7405370c78";
 const FAKE_CRISOL = `#!/usr/bin/env bun
 import { appendFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log(process.env.FAKE_VERSION ?? "0.3.1");
+  process.exit(0);
+}
 appendFileSync(process.env.FAKE_LOG, JSON.stringify(args) + "\\n");
 args.forEach((arg, i) => {
   if (arg === "--context" && readFileSync(args[i + 1], "utf8").trim() === "") {
@@ -452,5 +456,38 @@ describe("review.ts", () => {
     expect(outcome().tip).toBe(good);
     expect(reason()).toContain("(`! grep -q BROKEN src.txt` failed)");
     expect(sh(elsewhere, "branch", "--list", "crisol/r1")).toBe("");
+  });
+});
+
+describe("review, before Crisol starts in the PR checkout", () => {
+  test.each(["0.3.0", "not a version"])("a crisol reporting %s ends the Review with the version found and required, and runs nothing", async (version) => {
+    env.FAKE_VERSION = version;
+
+    expect(await run()).toBe(1);
+
+    expect(reason()).toContain(`\`${version}\``);
+    expect(reason()).toContain("0.3.1 or later");
+    expect(calls()).toEqual([]);
+    noReview();
+  });
+
+  test.each(["0.3.1", "v0.3.1", "0.10.0"])("a crisol reporting %s proceeds", async (version) => {
+    env.FAKE_VERSION = version;
+    plant({ verdict: "APPROVED", summary: "s", findings: [] });
+
+    expect(await run()).toBe(0);
+
+    expect(calls()).toHaveLength(2);
+  });
+
+  test("the version is read outside the PR checkout, where an older crisol would run its bunfig.toml preload", async () => {
+    const marker = path.join(root, "preloaded");
+    writeFileSync(path.join(repo, "preload.ts"), `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "");\n`);
+    writeFileSync(path.join(repo, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+    env.FAKE_VERSION = "0.3.0";
+
+    expect(await run()).toBe(1);
+
+    expect(existsSync(marker)).toBe(false);
   });
 });

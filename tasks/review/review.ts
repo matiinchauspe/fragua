@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { commentableLines, partitionByDiff } from "./diff-lines";
@@ -19,6 +20,7 @@ const EXTRACT_TIMEOUT_MINUTES = 5;
 const INSTALL = ["bun install --frozen-lockfile"];
 const GATE_TIMEOUT_MINUTES = 10;
 const WALK_BUDGET_MINUTES = 20;
+const MIN_CRISOL = "0.3.1";
 
 export const TEMPLATE_PATH = path.join(import.meta.dir, "prompt.md");
 
@@ -66,7 +68,7 @@ function required(env: ReviewOptions["env"], name: string): string {
 async function crisolRun(options: ReviewOptions, args: string[], timeoutMinutes: number): Promise<RunResult> {
   const hostMode = options.env.CI === "true" ? ["--no-container"] : [];
   const argv = ["crisol", "run", ...args, "--json", "--adapter", AGENT, "--model", MODEL, "--timeout", String(timeoutMinutes), ...hostMode];
-  // cwd is the PR checkout: safe only while CrisolVersion pins a crisol that skips bunfig.toml/.env.
+  // Call only after requireSafeCrisol: cwd is the PR checkout.
   const proc = Bun.spawn(argv, { cwd: options.cwd, env: options.env, stdout: "pipe", stderr: "inherit" });
   const stdout = await new Response(proc.stdout).text();
   await proc.exited;
@@ -79,6 +81,26 @@ async function crisolRun(options: ReviewOptions, args: string[], timeoutMinutes:
     return JSON.parse(line) as RunResult;
   } catch {
     throw new Error(`\`crisol run\` printed something that is not a Run result: ${line.slice(0, 200)}`);
+  }
+}
+
+function parseVersion(text: string): number[] | undefined {
+  return /^v?(\d+)\.(\d+)\.(\d+)$/.exec(text)?.slice(1).map(Number);
+}
+
+/** Probed outside the PR checkout: an older crisol would load its bunfig.toml just to print a version. */
+function requireSafeCrisol(env: ReviewOptions["env"]): void {
+  let found = "";
+  try {
+    const proc = Bun.spawnSync(["crisol", "--version"], { cwd: tmpdir(), env, stdout: "pipe", stderr: "pipe" });
+    if (proc.exitCode === 0) found = proc.stdout.toString().trim();
+  } catch {}
+  const version = parseVersion(found);
+  const min = parseVersion(MIN_CRISOL)!;
+  const at = version?.findIndex((n, i) => n !== min[i]) ?? -1;
+  if (version === undefined || (at !== -1 && version[at]! < min[at]!)) {
+    const reported = found === "" ? "nothing" : `\`${found.slice(0, 80)}\``;
+    throw new Error(`\`crisol --version\` reported ${reported}, and the Review needs Crisol ${MIN_CRISOL} or later, which loads no bunfig.toml or .env from the PR checkout`);
   }
 }
 
@@ -162,6 +184,7 @@ async function runReview(options: ReviewOptions): Promise<void> {
   writeFileSync(taskFile, task);
 
   const contexts = contextFiles(options.inputsDir).flatMap((file) => ["--context", file]);
+  requireSafeCrisol(env);
   const run = await crisolRun(
     options,
     ["--file", taskFile, ...contexts, "--base", headSha, "--max-iterations", String(MAX_ITERATIONS)],
