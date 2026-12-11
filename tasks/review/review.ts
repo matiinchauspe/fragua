@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { commentableLines, partitionByDiff } from "./diff-lines";
@@ -7,6 +8,7 @@ import { createGateRunner, readGates } from "./gate-runner";
 import { deriveVerdict, EXTRACTION_REQUEST, parseExtraction } from "./findings";
 import { describeWalk, walkGreenPrefix } from "./green-prefix";
 import type { Commit } from "./green-prefix";
+import { clearOutcome, writeOutcome } from "./outcome";
 import { buildReviewRequest, readYunqueSha, reviewBody } from "./review-request";
 import { fillTemplate } from "./template";
 
@@ -18,9 +20,7 @@ const EXTRACT_TIMEOUT_MINUTES = 5;
 const INSTALL = ["bun install --frozen-lockfile"];
 const GATE_TIMEOUT_MINUTES = 10;
 const WALK_BUDGET_MINUTES = 20;
-
-// Files the workflow reads. A stale one from an earlier call would read as this run's outcome.
-const OUTPUTS = ["review-request.json", "verdict.txt", "green-prefix.txt", "failure_reason.txt"];
+const MIN_CRISOL = "0.3.1";
 
 export const TEMPLATE_PATH = path.join(import.meta.dir, "prompt.md");
 
@@ -68,6 +68,7 @@ function required(env: ReviewOptions["env"], name: string): string {
 async function crisolRun(options: ReviewOptions, args: string[], timeoutMinutes: number): Promise<RunResult> {
   const hostMode = options.env.CI === "true" ? ["--no-container"] : [];
   const argv = ["crisol", "run", ...args, "--json", "--adapter", AGENT, "--model", MODEL, "--timeout", String(timeoutMinutes), ...hostMode];
+  // Call only after requireSafeCrisol: cwd is the PR checkout.
   const proc = Bun.spawn(argv, { cwd: options.cwd, env: options.env, stdout: "pipe", stderr: "inherit" });
   const stdout = await new Response(proc.stdout).text();
   await proc.exited;
@@ -80,6 +81,26 @@ async function crisolRun(options: ReviewOptions, args: string[], timeoutMinutes:
     return JSON.parse(line) as RunResult;
   } catch {
     throw new Error(`\`crisol run\` printed something that is not a Run result: ${line.slice(0, 200)}`);
+  }
+}
+
+function parseVersion(text: string): number[] | undefined {
+  return /^v?(\d+)\.(\d+)\.(\d+)$/.exec(text)?.slice(1).map(Number);
+}
+
+/** Probed outside the PR checkout: an older crisol would load its bunfig.toml just to print a version. */
+function requireSafeCrisol(env: ReviewOptions["env"]): void {
+  let found = "";
+  try {
+    const proc = Bun.spawnSync(["crisol", "--version"], { cwd: tmpdir(), env, stdout: "pipe", stderr: "pipe" });
+    if (proc.exitCode === 0) found = proc.stdout.toString().trim();
+  } catch {}
+  const version = parseVersion(found);
+  const min = parseVersion(MIN_CRISOL)!;
+  const at = version?.findIndex((n, i) => n !== min[i]) ?? -1;
+  if (version === undefined || (at !== -1 && version[at]! < min[at]!)) {
+    const reported = found === "" ? "nothing" : `\`${found.slice(0, 80)}\``;
+    throw new Error(`\`crisol --version\` reported ${reported}, and the Review needs Crisol ${MIN_CRISOL} or later, which loads no bunfig.toml or .env from the PR checkout`);
   }
 }
 
@@ -131,7 +152,7 @@ async function keepGreenPrefix(options: ReviewOptions, run: RunResult, headSha: 
   try {
     const walk = await walkGreenPrefix(commitsAbove(cwd, headSha, run.branch), runner.check);
     const last = walk.pushed.at(-1);
-    if (last !== undefined) writeFileSync(path.join(outDir, "green-prefix.txt"), `${last.sha}\n`);
+    if (last !== undefined) writeOutcome(outDir, { tip: last.sha });
     return new Error([reason, describeWalk(walk)].filter((part) => part !== "").join("\n\n"));
   } finally {
     runner.dispose();
@@ -163,6 +184,7 @@ async function runReview(options: ReviewOptions): Promise<void> {
   writeFileSync(taskFile, task);
 
   const contexts = contextFiles(options.inputsDir).flatMap((file) => ["--context", file]);
+  requireSafeCrisol(env);
   const run = await crisolRun(
     options,
     ["--file", taskFile, ...contexts, "--base", headSha, "--max-iterations", String(MAX_ITERATIONS)],
@@ -174,7 +196,7 @@ async function runReview(options: ReviewOptions): Promise<void> {
 
   // Pushed before the extraction pass: the Gates passed on the tip, whatever the review text turns out to be.
   const tip = git(cwd, ["rev-parse", `${run.branch}^{commit}`]).trim();
-  writeFileSync(path.join(outDir, "green-prefix.txt"), `${tip}\n`);
+  writeOutcome(outDir, { tip });
   try {
     await extractAndWrite(options, run, tip);
   } catch (error) {
@@ -200,30 +222,30 @@ async function extractAndWrite(options: ReviewOptions, run: RunResult, tip: stri
   const yunqueSha = readYunqueSha(readFileSync(lockPath, "utf8"));
   const body = reviewBody({ verdict, summary: extraction.summary, mismatch, dropped, stamp: { agent: AGENT, model: MODEL, yunqueSha } });
 
-  writeFileSync(path.join(outDir, "review-request.json"), JSON.stringify(buildReviewRequest({ commitId: tip, body, inline })));
-  writeFileSync(path.join(outDir, "verdict.txt"), `${verdict}\n`);
+  writeOutcome(outDir, { verdict, request: buildReviewRequest({ commitId: tip, body, inline }) });
 }
 
-/** Nothing here calls GitHub; the workflow publishes the outputs. */
+/** Nothing here calls GitHub: the agent runs in this process, and publish.ts holds the token it must never see. */
 export async function review(options: ReviewOptions): Promise<number> {
   mkdirSync(options.outDir, { recursive: true });
-  for (const name of OUTPUTS) rmSync(path.join(options.outDir, name), { force: true });
+  // A stale Outcome from an earlier call would read as this Review's.
+  clearOutcome(options.outDir);
   try {
     await runReview(options);
     return 0;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    writeFileSync(path.join(options.outDir, "failure_reason.txt"), `${reason}\n`);
+    writeOutcome(options.outDir, { reason });
     console.error(`review: ${reason}`);
     return 1;
   }
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({ options: { inputs: { type: "string" }, out: { type: "string" }, lock: { type: "string" }, skill: { type: "string" } } });
-  if (values.inputs === undefined || values.out === undefined || values.skill === undefined) {
-    console.error("Usage: bun review.ts --inputs <dir> --out <dir> --skill <path> [--lock <path>]");
+  const { values } = parseArgs({ options: { inputs: { type: "string" }, out: { type: "string" }, lock: { type: "string" }, skill: { type: "string" }, cwd: { type: "string" } } });
+  if (values.inputs === undefined || values.out === undefined || values.skill === undefined || values.cwd === undefined) {
+    console.error("Usage: bun review.ts --inputs <dir> --out <dir> --skill <path> --cwd <pr checkout> [--lock <path>]");
     process.exit(2);
   }
-  process.exit(await review({ inputsDir: values.inputs, outDir: values.out, env: process.env, cwd: process.cwd(), lockPath: values.lock, skillPath: values.skill }));
+  process.exit(await review({ inputsDir: values.inputs, outDir: values.out, env: process.env, cwd: path.resolve(values.cwd), lockPath: values.lock, skillPath: values.skill }));
 }

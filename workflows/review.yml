@@ -69,16 +69,28 @@ jobs:
           persist-credentials: false
 
       - name: Require an installed base
-        # Hits the install PR itself and any PR whose base was never installed; without this check
-        # the run fails later with no stated reason.
+        # Later steps run these entries from the base checkout, not the PR; without them the run
+        # fails there with no stated reason.
         run: |
           set -euo pipefail
+          block() {
+            jq -n --arg reason "$1" '{reason: $reason}' > "$RUNNER_TEMP/outcome.json"
+            echo "::error::$2"
+            exit 1
+          }
           for found in "$BASE_DIR/.crisol/agent-workflows/review" "$BASE_DIR/.fragua/lock" "$BASE_DIR/.agents/skills/yun-review-work/SKILL.md"; do
             if [ ! -e "$found" ]; then
               path=${found#"$BASE_DIR"/}
-              printf '%s\n' "the base branch \`${BASE_REF}\` has no \`${path}\`; merge the fragua install into it first, then re-add \`agent:review\`" > "$RUNNER_TEMP/failure_reason.txt"
-              echo "::error::the base branch $BASE_REF has no $path"
-              exit 1
+              block "the base branch \`${BASE_REF}\` has no \`${path}\`; merge the fragua install into it first, then re-add \`agent:review\`" \
+                "the base branch $BASE_REF has no $path"
+            fi
+          done
+          for entry in check-poll.ts review-inputs.ts review.ts publish.ts; do
+            found="$BASE_DIR/.crisol/agent-workflows/review/$entry"
+            if [ ! -e "$found" ]; then
+              path=${found#"$BASE_DIR"/}
+              block "the base branch \`${BASE_REF}\` carries an older fragua install without \`${path}\`; merge the fragua upgrade into it first, then re-add \`agent:review\`" \
+                "the base branch $BASE_REF carries an older fragua install without $path"
             fi
           done
 
@@ -96,157 +108,28 @@ jobs:
         working-directory: pr
         run: echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
+      - name: Set up Bun
+        # No step starts a Bun entry in `pr`: Bun would load the PR's bunfig.toml and .env, and a
+        # preload that needs node_modules or app env would crash the entry before it writes a reason.
+        # review.ts does start Crisol in `pr`: the pinned build skips that autoload.
+        id: bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - name: Refuse a red PR, wait for a pending one
         env:
           GH_TOKEN: ${{ github.token }}
           WAIT_SECONDS: "900"
           GRACE_SECONDS: "180"
           POLL_SECONDS: "20"
-        run: |
-          set -euo pipefail
-          reason() { printf '%s\n' "$1" > "$RUNNER_TEMP/failure_reason.txt"; }
-          start=$(date +%s)
-          deadline=$(( start + WAIT_SECONDS ))
-          grace_end=$(( start + GRACE_SECONDS ))
-          missing() {
-            reason "no check run is named \`${CHECK_NAME}\` at \`${HEAD_SHA}\`; the check runs there are: ${names:-none}"
-            echo "::error::no check run named '$CHECK_NAME' at $HEAD_SHA; the check runs there are: ${names:-none}"
-            exit 1
-          }
-          while :; do
-            state=$(gh api --paginate "repos/$GH_REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
-              --jq '.check_runs[] | {name, status, conclusion, id, details_url, suite: .check_suite.id}' | jq -sr --arg name "$CHECK_NAME" --arg run "$GITHUB_RUN_ID" '
-                # Own run excluded: a same-named job would wait on itself. Skipped runs excluded:
-                # the label this run adds starts a sibling run that skips.
-                . as $all
-                | map(select(((.details_url // "") | contains("/actions/runs/" + $run + "/")) | not)) as $runs
-                | ([$runs[] | select(.name == $name)] | sort_by(.id) | last) as $c
-                | ([$runs[] | select(.conclusion != "skipped")]) as $others
-                | (if $c == null then "none" elif $c.status != "completed" then "pending" else $c.conclusion end),
-                  ([$others[] | select(.status != "completed")] | length),
-                  ([$others[] | select(.status == "completed")] | length),
-                  ([(($all[] | select((.details_url // "") | contains("/actions/runs/" + $run + "/")) | .suite), 0)] | first),
-                  ([$runs[].name | gsub("[\\x00-\\x1f]"; " ")] | unique | join(", "))')
-            # The command substitution drops the trailing newline, so an empty last line (no
-            # names) makes the final read hit EOF and return 1.
-            { IFS= read -r conclusion; IFS= read -r active; IFS= read -r completed; IFS= read -r own; IFS= read -r names; } <<< "$state" || true
-            case "$conclusion" in
-              success|skipped|neutral) echo "'$CHECK_NAME' is $conclusion at $HEAD_SHA"; break ;;
-              pending) ;;
-              none)
-                # A check run may not exist until its job starts (a `needs:` job has none until its
-                # dependency completes), so absence is not final while a workflow run is alive.
-                # Suites with no check runs are ignored: an app that never reports can stay queued forever.
-                alive=$(gh api --paginate "repos/$GH_REPO/commits/$HEAD_SHA/check-suites?per_page=100" \
-                  --jq '.check_suites[] | {id, status, latest_check_runs_count}' | jq -sr --argjson own "${own:-0}" '
-                    [.[] | select(.id != $own and .status != "completed" and .latest_check_runs_count > 0)] | length')
-                if [ "$active" -eq 0 ] && [ "$alive" -eq 0 ] && { [ "$completed" -gt 0 ] || [ "$(date +%s)" -ge "$grace_end" ]; }; then
-                  missing
-                fi ;;
-              *)
-                reason "\`${CHECK_NAME}\` is red at \`${HEAD_SHA}\`; fix it and re-add \`agent:review\`"
-                echo "::error::'$CHECK_NAME' is $conclusion at $HEAD_SHA"
-                exit 1 ;;
-            esac
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-              [ "$conclusion" = none ] && missing
-              reason "\`${CHECK_NAME}\` did not finish within $(( WAIT_SECONDS / 60 )) minutes at \`${HEAD_SHA}\`; re-add \`agent:review\` once it has"
-              echo "::error::'$CHECK_NAME' still $conclusion at $HEAD_SHA"
-              exit 1
-            fi
-            echo "'$CHECK_NAME' is $conclusion; waiting"
-            sleep "$POLL_SECONDS"
-          done
+        run: bun "$BASE_DIR/.crisol/agent-workflows/review/check-poll.ts"
 
       - name: Prefetch the review inputs
-        working-directory: pr
-        # The agent step has no GitHub token and shares a VM with the App key, so it reads only
-        # text from authors with write access (write, maintain or admin), who could already push
-        # a workflow that reads the key. author_association is not that line: a read-only org
-        # member is a MEMBER. A failed lookup counts as no write access, so the run goes on.
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          inputs="$RUNNER_TEMP/review-inputs"
-          raw="$RUNNER_TEMP/review-raw"
-          mkdir -p "$inputs" "$raw"
-          or_none() { grep -q "[^[:space:]]" "$1" || printf '%s\n' "$2" > "$1"; }
-
-          git diff --no-color "origin/$BASE_REF...$HEAD_SHA" > "$inputs/diff.patch"
-          or_none "$inputs/diff.patch" "the pull request changes nothing"
-
-          gh pr view "$PR_NUMBER" --json body,author --jq . > "$raw/pr.json"
-          gh api --paginate "repos/$GH_REPO/issues/$PR_NUMBER/comments" --jq '.[]' | jq -s . > "$raw/comments.json"
-          # shellcheck disable=SC2016 # the $-names below are GraphQL variables
-          gh api graphql -F owner="${GH_REPO%/*}" -F name="${GH_REPO#*/}" -F number="$PR_NUMBER" -f query='
-            query($owner: String!, $name: String!, $number: Int!) {
-              repository(owner: $owner, name: $name) {
-                pullRequest(number: $number) {
-                  reviews(first: 100) { nodes { author { login } state body } }
-                  reviewThreads(first: 100) {
-                    nodes { path line isResolved comments(first: 50) { nodes { author { login } body } } }
-                  }
-                }
-              }
-            }' --jq .data.repository.pullRequest > "$raw/threads.json"
-
-          # The link is read even from an omitted body; the issue it names passes the same author check.
-          ticket=$(jq -r '.body // ""' "$raw/pr.json" | grep -oiE '\b(closes|fixes|resolves) #[0-9]+' | head -n1 | grep -oE '[0-9]+' || true)
-          issue_json="$raw/issue.json"
-          if [ -n "$ticket" ] && gh api "repos/$GH_REPO/issues/$ticket" > "$issue_json" 2>/dev/null; then :; else rm -f "$issue_json"; fi
-
-          writers="$raw/writers.txt"
-          : > "$writers"
-          logins=$(
-            {
-              jq -r '.author.login // empty' "$raw/pr.json"
-              jq -r '.[].user.login // empty' "$raw/comments.json"
-              jq -r '(.reviews.nodes[].author.login // empty), (.reviewThreads.nodes[].comments.nodes[].author.login // empty)' "$raw/threads.json"
-              if [ -f "$issue_json" ]; then jq -r '.user.login // empty' "$issue_json"; fi
-            } | sort -u
-          )
-          while IFS= read -r login; do
-            # Guards the API path; logins like x[bot] fail this and are skipped.
-            [[ "$login" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || continue
-            perm=$(gh api "repos/$GH_REPO/collaborators/$login/permission" --jq .permission 2>/dev/null) || continue
-            case "$perm" in write|maintain|admin) printf '%s\n' "$login" >> "$writers" ;; esac
-          done <<< "$logins"
-          can="def can: . as \$l | $(jq -R . "$writers" | jq -sc .) | any(.[]; . == \$l);"
-
-          jq -r "$can"'
-            if (.author.login | can) then (.body // "")
-            else "the pull request body omitted: its author does not have write access" end' "$raw/pr.json" > "$inputs/pr-body.md"
-          or_none "$inputs/pr-body.md" "the pull request has no body"
-
-          if [ -z "$ticket" ]; then
-            echo "no spec available" > "$inputs/ticket.md"
-          elif [ -f "$issue_json" ]; then
-            jq -r "$can"'
-              if (.user.login | can) then "# \(.title)\n\n\(.body // "")"
-              else "ticket #'"$ticket"' omitted: opened by an author without write access; judge the change against the PR body" end' "$issue_json" > "$inputs/ticket.md"
-          else
-            printf 'ticket #%s could not be read; no spec available\n' "$ticket" > "$inputs/ticket.md"
-          fi
-
-          jq -r "$can"'.[] | select(.user.login | can) | "### \(.user.login)\n\n\(.body)\n"' "$raw/comments.json" > "$inputs/comments.md"
-          or_none "$inputs/comments.md" "no comments"
-
-          jq -r "$can"'
-            ([.reviews.nodes[] | select(.body != "" and (.author.login | can)) | "### Review by \(.author.login) (\(.state))\n\n\(.body)\n"]
-              + [.reviewThreads.nodes[]
-                | . as $t
-                | [.comments.nodes[] | select(.author.login | can)]
-                | select(length > 0)
-                | "### Thread on \($t.path):\($t.line // "outdated")\(if $t.isResolved then " (resolved)" else "" end)\n\n"
-                  + ([.[] | "**\(.author.login)**: \(.body)"] | join("\n\n")) + "\n"])
-            | join("\n")' "$raw/threads.json" > "$inputs/review-threads.md"
-          or_none "$inputs/review-threads.md" "no reviews or review threads"
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
+          PR_DIR: ${{ github.workspace }}/pr
+        run: bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"
 
       - name: Install Claude Code and Crisol
         env:
@@ -273,8 +156,7 @@ jobs:
         id: review
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        working-directory: pr
-        run: bun "$BASE_DIR/.crisol/agent-workflows/review/review.ts" --inputs "$RUNNER_TEMP/review-inputs" --out "$RUNNER_TEMP" --lock "$BASE_DIR/.fragua/lock" --skill "$BASE_DIR/.agents/skills/yun-review-work/SKILL.md"
+        run: bun "$BASE_DIR/.crisol/agent-workflows/review/review.ts" --cwd "$GITHUB_WORKSPACE/pr" --inputs "$RUNNER_TEMP/review-inputs" --out "$RUNNER_TEMP" --lock "$BASE_DIR/.fragua/lock" --skill "$BASE_DIR/.agents/skills/yun-review-work/SKILL.md"
 
       - name: Keep the Crisol log
         # The only record of how many turns Crisol gave the agent, and why.
@@ -297,55 +179,25 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Push the fixes with a lease
-        # Runs after a failed review too: a Run that did not converge still leaves
-        # its green prefix, and every step after this one stays on success() so no
-        # review is posted for it. Pushed with the App token, so CI re-runs.
-        if: always() && steps.publish-token.outcome == 'success'
+      - name: Publish the Outcome
+        if: always() && steps.publish-token.outcome == 'success' && steps.bun.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') != ''
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
-        working-directory: pr
-        run: bash "$BASE_DIR/.crisol/agent-workflows/review/push-fixes.sh"
+          PR_DIR: ${{ github.workspace }}/pr
+        run: bun "$BASE_DIR/.crisol/agent-workflows/review/publish.ts"
 
-      - name: Post the review
+      - name: Block when the base cannot publish
+        # A queued Review whose PR branch was deleted fails at the checkout, before Bun; this bash
+        # step is then the only one left to clear in-progress.
+        if: always() && steps.publish-token.outcome == 'success' && (steps.bun.outcome != 'success' || hashFiles('base/.crisol/agent-workflows/review/publish.ts') == '')
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
         run: |
           set -euo pipefail
-          if ! gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --input "$RUNNER_TEMP/review-request.json" --silent; then
-            printf '%s\n' "GitHub refused the review; the fixes, if any, are pushed" > "$RUNNER_TEMP/failure_reason.txt"
-            exit 1
-          fi
-
-      - name: Ask for a human on ESCALATED
-        env:
-          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
-        run: |
-          set -euo pipefail
-          if [ "$(cat "$RUNNER_TEMP/verdict.txt")" = "ESCALATED" ]; then
-            gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f 'labels[]=needs-a-human' --silent
-          fi
-
-      - name: Mark blocked and say why
-        if: failure() && steps.publish-token.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
-        run: |
-          set -euo pipefail
-          reason_file="$RUNNER_TEMP/failure_reason.txt"
-          [ -s "$reason_file" ] || echo "the run failed before giving a reason; see the log" > "$reason_file"
-          {
-            echo "The agent review stopped: $(cat "$reason_file")"
-            echo ""
-            echo "Run: $RUN_URL"
-            echo ""
-            echo "Re-add \`agent:review\` to retry."
-          } > "$RUNNER_TEMP/blocked-comment.md"
+          reason=$(jq -r '.reason // empty' "$RUNNER_TEMP/outcome.json" 2>/dev/null || true)
+          [ -n "$reason" ] || reason="the run failed before giving a reason; see the log"
+          printf 'The agent review stopped: %s\n\nRun: %s\n\nRe-add `agent:review` to retry.\n' "$reason" "$RUN_URL" > "$RUNNER_TEMP/blocked-comment.md"
           gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f 'labels[]=agent:blocked' --silent
           gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/comments" -F body=@"$RUNNER_TEMP/blocked-comment.md" --silent
-
-      - name: Remove in-progress
-        if: always() && steps.publish-token.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
-        run: gh api -X DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/agent%3Ain-progress" --silent || true
+          gh api -X DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/agent%3Ain-progress" --silent || true
+          exit 1

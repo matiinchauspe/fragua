@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { readOutcome, type Outcome } from "./outcome";
 import { review, TEMPLATE_PATH } from "./review";
 import { fillTemplate } from "./template";
 
@@ -11,6 +12,10 @@ const YUNQUE_SHA = "b609606a2373e5ff2b2334ba45a64a7405370c78";
 const FAKE_CRISOL = `#!/usr/bin/env bun
 import { appendFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log(process.env.FAKE_VERSION ?? "0.3.1");
+  process.exit(0);
+}
 appendFileSync(process.env.FAKE_LOG, JSON.stringify(args) + "\\n");
 args.forEach((arg, i) => {
   if (arg === "--context" && readFileSync(args[i + 1], "utf8").trim() === "") {
@@ -104,6 +109,7 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 const plant = (value: unknown) => writeFileSync(extraction, `Review done.\n<output>${JSON.stringify(value)}</output>`);
 const calls = (): string[][] => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
 const output = (name: string) => readFileSync(path.join(out, name), "utf8");
+const outcome = (): Outcome => readOutcome(out);
 const run = (over: Partial<Parameters<typeof review>[0]> = {}) => review({ inputsDir: inputs, outDir: out, env, cwd: repo, skillPath: skill, install: [], ...over });
 
 describe("review", () => {
@@ -120,15 +126,15 @@ describe("review", () => {
     expect(await run()).toBe(0);
 
     const tip = sh(repo, "rev-parse", "crisol/r1");
-    const request = JSON.parse(output("review-request.json"));
+    const request = outcome().request!;
     expect(request.commit_id).toBe(tip);
     expect(request.event).toBe("COMMENT");
     expect(request.body).toStartWith(`**APPROVED** · \`claude-code / opus / yunque@${YUNQUE_SHA}\``);
     expect(request.body).toContain("`elsewhere.ts:9`");
     expect(request.comments).toEqual([{ path: "src.txt", line: 2, side: "RIGHT", body: "**SUGGESTION** · confirmed\n\nWording." }]);
-    expect(output("verdict.txt")).toBe("APPROVED\n");
-    expect(output("green-prefix.txt")).toBe(`${tip}\n`);
-    expect(existsSync(path.join(out, "failure_reason.txt"))).toBe(false);
+    expect(outcome().verdict).toBe("APPROVED");
+    expect(outcome().tip).toBe(tip);
+    expect(outcome().reason).toBeUndefined();
   });
 
   test("the stamp is read from lockPath, not from the PR checkout", async () => {
@@ -139,7 +145,7 @@ describe("review", () => {
 
     expect(await run({ lockPath: baseLock })).toBe(0);
 
-    expect(JSON.parse(output("review-request.json")).body).toContain("yunque@1111111111111111111111111111111111111111");
+    expect(outcome().request!.body).toContain("yunque@1111111111111111111111111111111111111111");
   });
 
   test("an extraction that says APPROVED over a confirmed CRITICAL yields ESCALATED and names the mismatch", async () => {
@@ -151,8 +157,8 @@ describe("review", () => {
 
     expect(await run()).toBe(0);
 
-    expect(output("verdict.txt")).toBe("ESCALATED\n");
-    const body = JSON.parse(output("review-request.json")).body;
+    expect(outcome().verdict).toBe("ESCALATED");
+    const body = outcome().request!.body;
     expect(body).toStartWith("**ESCALATED**");
     expect(body).toContain("The agent said APPROVED but left open 1 confirmed CRITICAL");
   });
@@ -202,7 +208,7 @@ describe("review", () => {
 
   test("a skill that cannot be read fails with a reason before crisol run starts", async () => {
     expect(await run({ skillPath: path.join(root, "nowhere", "SKILL.md") })).toBe(1);
-    expect(output("failure_reason.txt")).toContain("SKILL.md");
+    expect(outcome().reason).toContain("SKILL.md");
     expect(calls()).toEqual([]);
   });
 
@@ -227,22 +233,22 @@ describe("review", () => {
     const template = path.join(root, "bad.md");
     writeFileSync(template, "Review {{pr}}.");
     expect(await run({ templatePath: template })).toBe(1);
-    expect(output("failure_reason.txt")).toContain("{{pr}}");
+    expect(outcome().reason).toContain("{{pr}}");
     expect(calls()).toEqual([]);
   });
 
   test("an extraction without a valid <output> block fails with that reason and writes no review", async () => {
     writeFileSync(extraction, "All good, approved.");
     expect(await run()).toBe(1);
-    expect(output("failure_reason.txt")).toContain("no <output> block");
-    expect(existsSync(path.join(out, "review-request.json"))).toBe(false);
+    expect(outcome().reason).toContain("no <output> block");
+    expect(outcome().request).toBeUndefined();
   });
 
   test("a Run that is not verified fails with its status and reason, and asks for no extraction", async () => {
     env.FAKE_STATUS = "unverified";
     env.FAKE_REASON = "no Gate ran";
     expect(await run()).toBe(1);
-    expect(output("failure_reason.txt")).toBe("the Crisol Run ended unverified: no Gate ran\n");
+    expect(outcome().reason).toBe("the Crisol Run ended unverified: no Gate ran");
     expect(calls()).toHaveLength(1);
   });
 
@@ -263,10 +269,10 @@ describe("review", () => {
 const GOOD = (n: number) => `one\ntwo\nfix ${n}\n`;
 const BAD = "one\ntwo\nBROKEN\n";
 const fixes = (...contents: string[]) => (env.FAKE_FIXES = JSON.stringify(contents));
-const reason = () => output("failure_reason.txt");
+const reason = () => outcome().reason!;
 const noReview = () => {
-  expect(existsSync(path.join(out, "review-request.json"))).toBe(false);
-  expect(existsSync(path.join(out, "verdict.txt"))).toBe(false);
+  expect(outcome().request).toBeUndefined();
+  expect(outcome().verdict).toBeUndefined();
 };
 
 describe("review, when the Run does not verify", () => {
@@ -278,7 +284,7 @@ describe("review, when the Run does not verify", () => {
     expect(await run()).toBe(1);
 
     const [first, second, third] = sh(repo, "rev-list", "--reverse", `${env.HEAD_SHA}..crisol/r1`).split("\n");
-    expect(output("green-prefix.txt")).toBe(`${second}\n`);
+    expect(outcome().tip).toBe(second);
     const text = reason();
     expect(text).toStartWith("the Crisol Run ended not-converged: Gates still red after 2 iterations");
     expect(text).toContain(`- \`${first!.slice(0, 7)}\` fix: 1`);
@@ -296,7 +302,7 @@ describe("review, when the Run does not verify", () => {
     expect(await run()).toBe(1);
 
     const [first] = sh(repo, "rev-list", "--reverse", `${env.HEAD_SHA}..crisol/r1`).split("\n");
-    expect(output("green-prefix.txt")).toBe(`${first}\n`);
+    expect(outcome().tip).toBe(first);
     expect(reason()).toContain("which was dropped)");
   });
 
@@ -306,7 +312,7 @@ describe("review, when the Run does not verify", () => {
 
     expect(await run()).toBe(1);
 
-    expect(existsSync(path.join(out, "green-prefix.txt"))).toBe(false);
+    expect(outcome().tip).toBeUndefined();
     expect(reason()).toContain("No fix was pushed.");
   });
 
@@ -317,7 +323,7 @@ describe("review, when the Run does not verify", () => {
 
     expect(await run()).toBe(1);
 
-    expect(existsSync(path.join(out, "green-prefix.txt"))).toBe(false);
+    expect(outcome().tip).toBeUndefined();
     expect(reason()).toContain("failed)");
   });
 
@@ -334,7 +340,7 @@ describe("review, when the Run does not verify", () => {
     env.FAKE_NO_FETCH_BACK = "1";
     expect(await run()).toBe(1);
     expect(reason()).toContain("no fix is kept");
-    expect(existsSync(path.join(out, "green-prefix.txt"))).toBe(false);
+    expect(outcome().tip).toBeUndefined();
   });
 
   test.each([
@@ -353,7 +359,7 @@ describe("review, when the Run does not verify", () => {
     expect(await run()).toBe(1);
 
     expect(reason()).toContain("declares no Gate");
-    expect(existsSync(path.join(out, "green-prefix.txt"))).toBe(false);
+    expect(outcome().tip).toBeUndefined();
     noReview();
   });
 
@@ -364,15 +370,15 @@ describe("review, when the Run does not verify", () => {
 
     expect(await run()).toBe(1);
 
-    expect(reason()).toBe("the agent parked the Run: Which retention do you want?\nCRISOL-STOP: parked\n");
-    expect(existsSync(path.join(out, "green-prefix.txt"))).toBe(false);
+    expect(reason()).toBe("the agent parked the Run: Which retention do you want?\nCRISOL-STOP: parked");
+    expect(outcome().tip).toBeUndefined();
     noReview();
     expect(calls()).toHaveLength(1);
   });
 
   test.each([
-    ["unverified", "no Gate ran", "the Crisol Run ended unverified: no Gate ran\n"],
-    ["checkpoint", "context is deep", "the Crisol Run ended checkpoint: context is deep\n"],
+    ["unverified", "no Gate ran", "the Crisol Run ended unverified: no Gate ran"],
+    ["checkpoint", "context is deep", "the Crisol Run ended checkpoint: context is deep"],
   ])("%s fails with its reason, pushes nothing and posts no review", async (status, why, expected) => {
     env.FAKE_STATUS = status;
     env.FAKE_REASON = why;
@@ -381,7 +387,7 @@ describe("review, when the Run does not verify", () => {
     expect(await run()).toBe(1);
 
     expect(reason()).toBe(expected);
-    expect(existsSync(path.join(out, "green-prefix.txt"))).toBe(false);
+    expect(outcome().tip).toBeUndefined();
     noReview();
   });
 
@@ -389,7 +395,7 @@ describe("review, when the Run does not verify", () => {
     env.FAKE_CRASH = "1";
     expect(await run()).toBe(1);
     expect(reason()).toContain("printed no Run result");
-    expect(existsSync(path.join(out, "green-prefix.txt"))).toBe(false);
+    expect(outcome().tip).toBeUndefined();
     noReview();
   });
 
@@ -400,7 +406,7 @@ describe("review, when the Run does not verify", () => {
     expect(await run()).toBe(1);
 
     const tip = sh(repo, "rev-parse", "crisol/r1");
-    expect(output("green-prefix.txt")).toBe(`${tip}\n`);
+    expect(outcome().tip).toBe(tip);
     expect(reason()).toContain("no <output> block");
     expect(reason()).toContain("Pushed to the branch");
     expect(reason()).toContain("fix: 2");
@@ -409,12 +415,12 @@ describe("review, when the Run does not verify", () => {
 
   test("outputs left by an earlier call never read as this one's", async () => {
     mkdirSync(out, { recursive: true });
-    for (const name of ["green-prefix.txt", "verdict.txt", "review-request.json"]) writeFileSync(path.join(out, name), "stale");
+    writeFileSync(path.join(out, "outcome.json"), JSON.stringify({ tip: "stale", verdict: "APPROVED", request: {} }));
     env.FAKE_STATUS = "unverified";
 
     expect(await run()).toBe(1);
 
-    expect(existsSync(path.join(out, "green-prefix.txt"))).toBe(false);
+    expect(outcome().tip).toBeUndefined();
     noReview();
   });
 });
@@ -427,5 +433,61 @@ describe("review.ts", () => {
     expect(calls[0]![0]).toContain('"--adapter", AGENT');
     expect(calls[0]![0]).toContain('"--model", MODEL');
     expect(source.match(/crisol",\s*"run"/g)).toHaveLength(1);
+  });
+
+  test("started outside the PR checkout, it runs Crisol and the Gates in the checkout --cwd names", () => {
+    // Through the CLI the default install runs (no install: [] as in run()), and bun install needs a package.json.
+    writeFileSync(path.join(repo, "package.json"), "{}\n");
+    sh(repo, "add", "package.json");
+    sh(repo, "commit", "-qm", "package");
+    env.HEAD_SHA = sh(repo, "rev-parse", "HEAD");
+    env.FAKE_STATUS = "not-converged";
+    fixes(GOOD(1), BAD);
+    const elsewhere = path.join(root, "elsewhere");
+    sh(root, "clone", "-q", path.join(root, "origin.git"), elsewhere);
+
+    const entry = Bun.spawnSync(
+      ["bun", path.join(import.meta.dir, "review.ts"), "--inputs", inputs, "--out", out, "--skill", skill, "--lock", path.join(repo, ".fragua/lock"), "--cwd", repo],
+      { cwd: elsewhere, env, stdout: "pipe", stderr: "pipe" },
+    );
+
+    expect(entry.exitCode).toBe(1);
+    const [good] = sh(repo, "rev-list", "--reverse", `${env.HEAD_SHA}..crisol/r1`).split("\n");
+    expect(outcome().tip).toBe(good);
+    expect(reason()).toContain("(`! grep -q BROKEN src.txt` failed)");
+    expect(sh(elsewhere, "branch", "--list", "crisol/r1")).toBe("");
+  });
+});
+
+describe("review, before Crisol starts in the PR checkout", () => {
+  test.each(["0.3.0", "not a version"])("a crisol reporting %s ends the Review with the version found and required, and runs nothing", async (version) => {
+    env.FAKE_VERSION = version;
+
+    expect(await run()).toBe(1);
+
+    expect(reason()).toContain(`\`${version}\``);
+    expect(reason()).toContain("0.3.1 or later");
+    expect(calls()).toEqual([]);
+    noReview();
+  });
+
+  test.each(["0.3.1", "v0.3.1", "0.10.0"])("a crisol reporting %s proceeds", async (version) => {
+    env.FAKE_VERSION = version;
+    plant({ verdict: "APPROVED", summary: "s", findings: [] });
+
+    expect(await run()).toBe(0);
+
+    expect(calls()).toHaveLength(2);
+  });
+
+  test("the version is read outside the PR checkout, where an older crisol would run its bunfig.toml preload", async () => {
+    const marker = path.join(root, "preloaded");
+    writeFileSync(path.join(repo, "preload.ts"), `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "");\n`);
+    writeFileSync(path.join(repo, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+    env.FAKE_VERSION = "0.3.0";
+
+    expect(await run()).toBe(1);
+
+    expect(existsSync(marker)).toBe(false);
   });
 });

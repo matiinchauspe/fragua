@@ -3,24 +3,8 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-const WORKFLOW = path.join(import.meta.dir, "..", "..", "workflows", "review.yml");
+const ENTRY = path.join(import.meta.dir, "review-inputs.ts");
 
-// The step is the code under test, so it is cut out of the workflow as written rather than
-// copied into a script a later edit of the workflow could leave behind.
-function prefetchStep(): string {
-  const lines = readFileSync(WORKFLOW, "utf8").split("\n");
-  const start = lines.findIndex((l) => l.trim() === "- name: Prefetch the review inputs");
-  const end = lines.findIndex((l, i) => i > start && /^ {6}- name:/.test(l));
-  const body = lines.slice(start, end);
-  const run = body.findIndex((l) => l.trim() === "run: |");
-  if (start < 0 || run < 0) throw new Error("the Prefetch step was not found in workflows/review.yml");
-  return body
-    .slice(run + 1)
-    .map((l) => l.slice(10))
-    .join("\n");
-}
-
-// Runs the step's own --jq, the part under test; a login absent from perms.json fails like GitHub's 404.
 const FAKE_GH = `#!/usr/bin/env bash
 set -euo pipefail
 jq_expr=""
@@ -29,9 +13,17 @@ for ((i = 0; i < \${#args[@]}; i++)); do
   [ "\${args[i]}" = "--jq" ] && jq_expr="\${args[i+1]}"
 done
 fx="$FIXTURES"
+n=$(( $(wc -l < "$fx/calls.log" 2>/dev/null || echo 0) + 1 ))
+echo "$1 $2" >> "$fx/calls.log"
+failure=$(sed -n "\${n}p" "$fx/failures" 2>/dev/null || true)
+if [ -n "$failure" ]; then echo "$failure" >&2; exit 1; fi
 case "$1 $2" in
   "pr view") jq -r "$jq_expr" "$fx/pr.json" ;;
-  "api graphql") jq -r "$jq_expr" "$fx/graphql.json" ;;
+  "api graphql")
+    after=""
+    for a in "$@"; do case "$a" in after=*) after="\${a#after=}" ;; esac; done
+    echo "\${after:-first}" >> "$fx/graphql.log"
+    jq -r "$jq_expr" "$fx/graphql\${after:+-$after}.json" ;;
   "api --paginate") jq -r "$jq_expr" "$fx/comments.json" ;;
   api\\ repos/*/collaborators/*/permission)
     login=$(basename "$(dirname "$2")")
@@ -47,17 +39,19 @@ esac
 `;
 
 const FAKE_GIT = `#!/usr/bin/env bash
+[ -d .git ] || { echo "fatal: not a git repository" >&2; exit 128; }
 echo "diff --git a/f b/f"
 `;
 
 let root: string;
 let fixtures: string;
 let tmp: string;
+let prDir: string;
 
 const write = (name: string, value: unknown) => writeFileSync(path.join(fixtures, name), JSON.stringify(value));
 const permissions = (perms: Record<string, string>) => write("perms.json", perms);
 
-function prefetch(prBody: string, prAuthor = "writer") {
+function runPrefetch(prBody: string, prAuthor = "writer") {
   write("pr.json", { body: prBody, author: { login: prAuthor } });
   const bin = path.join(root, "bin");
   Bun.spawnSync(["mkdir", "-p", bin]);
@@ -65,7 +59,8 @@ function prefetch(prBody: string, prAuthor = "writer") {
   writeFileSync(path.join(bin, "git"), FAKE_GIT);
   chmodSync(path.join(bin, "gh"), 0o755);
   chmodSync(path.join(bin, "git"), 0o755);
-  const proc = Bun.spawnSync(["bash", "-c", prefetchStep()], {
+  const proc = Bun.spawnSync(["bun", ENTRY], {
+    cwd: root,
     stdout: "pipe",
     stderr: "pipe",
     env: {
@@ -73,24 +68,45 @@ function prefetch(prBody: string, prAuthor = "writer") {
       HOME: process.env.HOME!,
       FIXTURES: fixtures,
       RUNNER_TEMP: tmp,
+      PR_DIR: prDir,
       GH_REPO: "o/r",
       PR_NUMBER: "7",
       BASE_REF: "main",
       HEAD_SHA: "abc",
+      RETRY_SECONDS: "0",
     },
   });
-  if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
+  let reason: string | undefined;
+  try {
+    reason = (JSON.parse(readFileSync(path.join(tmp, "outcome.json"), "utf8")) as { reason?: string }).reason;
+  } catch {}
+  return { code: proc.exitCode, stderr: proc.stderr.toString(), reason };
+}
+
+function prefetch(prBody: string, prAuthor = "writer") {
+  const proc = runPrefetch(prBody, prAuthor);
+  if (proc.code !== 0) throw new Error(proc.stderr);
   const read = (f: string) => readFileSync(path.join(tmp, "review-inputs", f), "utf8");
-  const lookupLog = path.join(fixtures, "lookups.log");
-  const lookups = existsSync(lookupLog) ? readFileSync(lookupLog, "utf8").split("\n").filter(Boolean) : [];
-  return { comments: read("comments.md"), threads: read("review-threads.md"), ticket: read("ticket.md"), prBody: read("pr-body.md"), lookups };
+  const lines = (log: string) => {
+    const file = path.join(fixtures, log);
+    return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+  };
+  return {
+    comments: read("comments.md"),
+    threads: read("review-threads.md"),
+    ticket: read("ticket.md"),
+    prBody: read("pr-body.md"),
+    lookups: lines("lookups.log"),
+    graphqlPages: lines("graphql.log"),
+  };
 }
 
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "review-inputs-test-"));
   fixtures = path.join(root, "fixtures");
   tmp = path.join(root, "tmp");
-  Bun.spawnSync(["mkdir", "-p", fixtures, tmp]);
+  prDir = path.join(root, "pr");
+  Bun.spawnSync(["mkdir", "-p", fixtures, tmp, path.join(prDir, ".git")]);
   write("comments.json", []);
   write("graphql.json", { data: { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: [] } } } } });
   permissions({ writer: "write" });
@@ -199,6 +215,12 @@ describe("review inputs", () => {
     expect(prBody).toBe("the pull request body omitted: its author does not have write access\n");
   });
 
+  test("the diff is taken in PR_DIR, not in the cwd", () => {
+    prefetch("body");
+
+    expect(readFileSync(path.join(tmp, "review-inputs", "diff.patch"), "utf8")).toContain("diff --git a/f b/f");
+  });
+
   test("a PR body by an author with write access is written in full", () => {
     expect(prefetch("a body from a writer").prBody).toBe("a body from a writer\n");
   });
@@ -212,6 +234,16 @@ describe("review inputs", () => {
     expect(comments).toContain("from a writer");
     expect(comments).not.toContain("FAILED LOOKUP");
     expect(prBody).toContain("omitted");
+  });
+
+  test("a login that is not a safe name is skipped without a lookup", () => {
+    permissions({ "dependabot[bot]": "write", writer: "write" });
+    write("comments.json", [comment("dependabot[bot]", "FROM A BOT"), comment("writer", "from a writer")]);
+
+    const { comments, lookups } = prefetch("body");
+
+    expect(comments).not.toContain("FROM A BOT");
+    expect(lookups).toEqual(["writer"]);
   });
 
   test("each distinct author is looked up once", () => {
@@ -231,5 +263,153 @@ describe("review inputs", () => {
     const { lookups } = prefetch("closes #12", "writer");
 
     expect(lookups.sort()).toEqual(["other", "writer"]);
+  });
+
+  const c = (login: string, body: string) => ({ author: { login }, body });
+  const page = (hasNextPage: boolean, endCursor: string | null = null) => ({ hasNextPage, endCursor });
+  const pullRequest = (pr: unknown) => ({ data: { repository: { pullRequest: pr } } });
+
+  test("every page of reviews, of threads and of a thread's comments reaches review-threads.md, in order, through the writers rule", () => {
+    permissions({ writer: "write", maint: "maintain", "read-only-member": "read" });
+    write(
+      "graphql.json",
+      pullRequest({
+        reviews: { nodes: [{ author: { login: "writer" }, state: "COMMENTED", body: "review one" }], pageInfo: page(true, "reviews-2") },
+        reviewThreads: {
+          nodes: [
+            {
+              id: "thread-a",
+              path: "a.ts",
+              line: 1,
+              isResolved: false,
+              comments: { nodes: [c("writer", "a first")], pageInfo: page(true, "thread-a-2") },
+            },
+          ],
+          pageInfo: page(true, "threads-2"),
+        },
+      }),
+    );
+    write(
+      "graphql-reviews-2.json",
+      pullRequest({
+        reviews: {
+          nodes: [
+            { author: { login: "read-only-member" }, state: "COMMENTED", body: "READ-ONLY REVIEW" },
+            { author: { login: "maint" }, state: "APPROVED", body: "review two" },
+          ],
+          pageInfo: page(false),
+        },
+      }),
+    );
+    write(
+      "graphql-thread-a-2.json",
+      { data: { node: { comments: { nodes: [c("read-only-member", "READ-ONLY REPLY"), c("maint", "a second")], pageInfo: page(true, "thread-a-3") } } } },
+    );
+    write("graphql-thread-a-3.json", { data: { node: { comments: { nodes: [c("writer", "a third")], pageInfo: page(false) } } } });
+    write(
+      "graphql-threads-2.json",
+      pullRequest({
+        reviewThreads: {
+          nodes: [
+            { id: "thread-b", path: "b.ts", line: 2, isResolved: true, comments: { nodes: [c("maint", "b first")], pageInfo: page(false) } },
+            { id: "thread-c", path: "c.ts", line: 3, isResolved: false, comments: { nodes: [c("read-only-member", "ONLY READ-ONLY")], pageInfo: page(false) } },
+          ],
+          pageInfo: page(false),
+        },
+      }),
+    );
+
+    const { threads } = prefetch("body");
+
+    expect(threads).toBe(
+      "### Review by writer (COMMENTED)\n\nreview one\n\n" +
+        "### Review by maint (APPROVED)\n\nreview two\n\n" +
+        "### Thread on a.ts:1\n\n**writer**: a first\n\n**maint**: a second\n\n**writer**: a third\n\n" +
+        "### Thread on b.ts:2 (resolved)\n\n**maint**: b first\n\n",
+    );
+  });
+
+  test("a PR whose reviews and threads fit on one page is read in one call and written as before", () => {
+    permissions({ writer: "write", "read-only-member": "read" });
+    write(
+      "graphql.json",
+      pullRequest({
+        reviews: {
+          nodes: [
+            { author: { login: "writer" }, state: "CHANGES_REQUESTED", body: "fix it" },
+            { author: { login: "writer" }, state: "APPROVED", body: "" },
+          ],
+          pageInfo: page(false),
+        },
+        reviewThreads: {
+          nodes: [
+            {
+              id: "thread-a",
+              path: "a.ts",
+              line: null,
+              isResolved: false,
+              comments: { nodes: [c("writer", "here"), c("read-only-member", "NOT HERE")], pageInfo: page(false) },
+            },
+          ],
+          pageInfo: page(false),
+        },
+      }),
+    );
+
+    const { threads, graphqlPages } = prefetch("body");
+
+    expect(graphqlPages).toEqual(["first"]);
+    expect(threads).toBe("### Review by writer (CHANGES_REQUESTED)\n\nfix it\n\n### Thread on a.ts:outdated\n\n**writer**: here\n\n");
+  });
+});
+
+describe("review inputs under a failing gh", () => {
+  const failing = (...stderr: string[]) => writeFileSync(path.join(fixtures, "failures"), `${stderr.join("\n")}\n`);
+  const calls = () => readFileSync(path.join(fixtures, "calls.log"), "utf8").trim().split("\n");
+  const page = (hasNextPage: boolean, endCursor: string | null = null) => ({ hasNextPage, endCursor });
+  const pullRequest = (pr: unknown) => ({ data: { repository: { pullRequest: pr } } });
+  const review = (body: string) => ({ author: { login: "writer" }, state: "COMMENTED", body });
+
+  // Calls run in order: pr view, issue comments, the first GraphQL page, then the second page.
+  const SECOND_PAGE = 4;
+  const failingCall = (call: number, ...stderr: string[]) => failing(...Array<string>(call - 1).fill(""), ...stderr);
+
+  beforeEach(() => {
+    write("graphql.json", pullRequest({ reviews: { nodes: [review("one")], pageInfo: page(true, "reviews-2") }, reviewThreads: { nodes: [] } }));
+    write("graphql-reviews-2.json", pullRequest({ reviews: { nodes: [review("two")], pageInfo: page(false) } }));
+  });
+
+  test("one transient failure on a GraphQL page, then success, writes the inputs as before", () => {
+    failingCall(SECOND_PAGE, "gh: Bad Gateway (HTTP 502)");
+
+    const { threads, graphqlPages } = prefetch("body");
+
+    expect(threads).toBe("### Review by writer (COMMENTED)\n\none\n\n### Review by writer (COMMENTED)\n\ntwo\n\n");
+    expect(graphqlPages).toEqual(["first", "reviews-2"]);
+  });
+
+  test("three transient failures in a row write a reason naming the failed call", () => {
+    failingCall(
+      SECOND_PAGE,
+      "error connecting to api.github.com",
+      "gh: Service Unavailable (HTTP 503)",
+      "gh: API rate limit exceeded for installation ID 1. (HTTP 403)",
+    );
+
+    const r = runPrefetch("body");
+
+    expect(r.code).toBe(1);
+    expect(calls()).toHaveLength(SECOND_PAGE + 2);
+    expect(r.reason).toBe("`gh api graphql` failed 3 times in a row reading a page of reviews");
+  });
+
+  test("a non-transient failure writes a reason on the first attempt", () => {
+    failing("gh: Not Found (HTTP 404)");
+
+    const r = runPrefetch("body");
+
+    expect(r.code).toBe(1);
+    expect(calls()).toHaveLength(1);
+    expect(r.reason).toBe("`gh pr view 7` failed");
   });
 });

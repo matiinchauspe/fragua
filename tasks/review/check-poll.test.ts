@@ -3,20 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-const WORKFLOW = path.join(import.meta.dir, "..", "..", "workflows", "review.yml");
-
-function pollStep(): string {
-  const lines = readFileSync(WORKFLOW, "utf8").split("\n");
-  const start = lines.findIndex((l) => l.trim() === "- name: Refuse a red PR, wait for a pending one");
-  const end = lines.findIndex((l, i) => i > start && /^ {6}- name:/.test(l));
-  const body = lines.slice(start, end);
-  const run = body.findIndex((l) => l.trim() === "run: |");
-  if (start < 0 || run < 0) throw new Error("the check poll step was not found in workflows/review.yml");
-  return body
-    .slice(run + 1)
-    .map((l) => l.slice(10))
-    .join("\n");
-}
+const ENTRY = path.join(import.meta.dir, "check-poll.ts");
 
 const FAKE_GH = `#!/usr/bin/env bash
 set -euo pipefail
@@ -25,6 +12,10 @@ args=("$@")
 for ((i = 0; i < \${#args[@]}; i++)); do
   [ "\${args[i]}" = "--jq" ] && jq_expr="\${args[i+1]}"
 done
+n=$(( $(wc -l < "$FIXTURES/calls.log" 2>/dev/null || echo 0) + 1 ))
+echo "$*" >> "$FIXTURES/calls.log"
+failure=$(sed -n "\${n}p" "$FIXTURES/failures" 2>/dev/null || true)
+if [ -n "$failure" ]; then echo "$failure" >&2; exit 1; fi
 case "$1 $2" in
   api\\ --paginate)
     case "$3" in
@@ -63,7 +54,7 @@ function poll(checkRuns: unknown[], env: Record<string, string> = {}, suites: un
   writeFileSync(path.join(root, "check-runs.json"), JSON.stringify({ check_runs: checkRuns }));
   writeFileSync(path.join(root, "check-suites.json"), JSON.stringify({ check_suites: suites }));
   const started = Date.now();
-  const proc = Bun.spawnSync(["bash", "-c", pollStep()], {
+  const proc = Bun.spawnSync(["bun", ENTRY], {
     stdout: "pipe",
     stderr: "pipe",
     env: {
@@ -83,7 +74,7 @@ function poll(checkRuns: unknown[], env: Record<string, string> = {}, suites: un
   });
   let reason = "";
   try {
-    reason = readFileSync(path.join(tmp, "failure_reason.txt"), "utf8");
+    reason = (JSON.parse(readFileSync(path.join(tmp, "outcome.json"), "utf8")) as { reason: string }).reason;
   } catch {}
   return { code: proc.exitCode, stdout: proc.stdout.toString(), reason, seconds: (Date.now() - started) / 1000 };
 }
@@ -104,7 +95,7 @@ describe("the check poll", () => {
     expect(r.code).toBe(1);
     expect(r.seconds).toBeLessThan(5);
     expect(r.reason).toContain("no check run is named `build`");
-    expect(r.reason).toContain("lint, test (ubuntu-latest, 20)");
+    expect(r.reason).toEndWith("the check runs there are: `lint`, `test (ubuntu-latest, 20)`");
   });
 
   test("a missing name keeps waiting past the grace while a needs:-style check is in progress, then fails as missing at the ceiling", () => {
@@ -177,6 +168,62 @@ describe("the check poll", () => {
     const r = poll([run("review", 9, "in_progress", null, 999), run("lint", 1, "completed", "success")], { CHECK_NAME: "review" });
     expect(r.code).toBe(1);
     expect(r.reason).toContain("no check run is named `review`");
-    expect(r.reason).not.toContain("are: lint, review");
+    expect(r.reason).toEndWith("the check runs there are: `lint`");
+  });
+});
+
+describe("check-run names in the reason", () => {
+  test("each name reaches the reason as inert inline code, with control characters removed", () => {
+    const names = ["[x](http://evil.example)", "@someone", "**bold**", "a`b", "line\nbreak", "`tick", "x``y"];
+    const r = poll(names.map((name, i) => run(name, i + 1, "completed", "success")));
+    expect(r.code).toBe(1);
+    expect(r.reason).toEndWith("the check runs there are: `**bold**`, `@someone`, `[x](http://evil.example)`, `` `tick ``, ``a`b``, `linebreak`, ```x``y```");
+  });
+
+  test("a CHECK_NAME carrying a backtick cannot close its span", () => {
+    const r = poll([run("lint", 1, "completed", "success")], { CHECK_NAME: "a`b" });
+    expect(r.reason).toStartWith("no check run is named ``a`b`` at `abc123`");
+  });
+});
+
+describe("the check poll under a failing gh", () => {
+  const CHECK_RUNS_CALL = "`gh api repos/o/r/commits/abc123/check-runs?per_page=100`";
+  // One stderr line per gh call, in order; the calls after the last line succeed.
+  const failing = (...stderr: string[]) => writeFileSync(path.join(root, "failures"), `${stderr.join("\n")}\n`);
+  const attempts = () => readFileSync(path.join(root, "calls.log"), "utf8").trim().split("\n").length;
+
+  test("one transient failure, then success, waits as normal", () => {
+    failing("gh: Server Error (HTTP 502)");
+    const r = poll([run("build", 1, "completed", "success")], { POLL_SECONDS: "0" });
+    expect(r.code).toBe(0);
+    expect(attempts()).toBe(2);
+  });
+
+  test("three transient failures in a row block with a reason naming the failed call", () => {
+    failing(
+      "error connecting to api.github.com",
+      "gh: Service Unavailable (HTTP 503)",
+      "gh: API rate limit exceeded for installation ID 1. (HTTP 403)",
+    );
+    const r = poll([run("build", 1, "completed", "success")], { POLL_SECONDS: "0" });
+    expect(r.code).toBe(1);
+    expect(attempts()).toBe(3);
+    expect(r.reason).toContain(`${CHECK_RUNS_CALL} failed 3 times in a row`);
+  });
+
+  test("a non-transient failure blocks on the first attempt", () => {
+    failing("gh: Not Found (HTTP 404)");
+    const r = poll([run("build", 1, "completed", "success")], { POLL_SECONDS: "0" });
+    expect(r.code).toBe(1);
+    expect(attempts()).toBe(1);
+    expect(r.reason).toContain(`${CHECK_RUNS_CALL} failed`);
+  });
+
+  test("the retries never extend the wait past the deadline", () => {
+    failing("gh: Bad Gateway (HTTP 502)", "gh: Bad Gateway (HTTP 502)", "gh: Bad Gateway (HTTP 502)");
+    const r = poll([run("build", 1, "completed", "success")], { WAIT_SECONDS: "1", POLL_SECONDS: "30" });
+    expect(r.code).toBe(1);
+    expect(r.seconds).toBeLessThan(5);
+    expect(r.reason).toContain(`${CHECK_RUNS_CALL} failed`);
   });
 });

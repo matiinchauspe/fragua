@@ -16,6 +16,14 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - name: Go tests
         run: go test ./...
+      - name: Go lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+      - name: Install TypeScript
+        run: bun install --frozen-lockfile
+      - name: Typecheck tasks
+        run: bunx tsc --noEmit
       - name: Task tests
         # The tasks are installed as code only, so this is the one place their tests run.
         run: bun test tasks
