@@ -1,1 +1,113 @@
-# fragua
+<p align="center">
+  <img src="assets/banner.png" alt="La Fragua" width="640">
+</p>
+
+**You steer. The agent forges.** `fragua` installs La Fragua's software factory into a repository:
+you label a pull request, and an agent reviews it and fixes what it can on GitHub Actions, with
+your machine off.
+
+> [!IMPORTANT]
+> As of 2026-12-10: `fragua install --repo` installs the review factory into a repo, and its Go and
+> task tests pass. Not built yet: a release, the install on your own machine (`fragua install`
+> without `--repo`), and the TUI that will drive the installer. Not fit for production.
+
+```text
+$ fragua install --repo ../tenaza --version b609606… --check-name "Test and typecheck"
+installed review at yunque@b609606… into ../tenaza
+
+Before the first run, the repo needs:
+  - the GitHub App "fragua-bot", installed on it (the workflow looks it up by that slug)
+  - secrets FACTORY_APP_ID and FACTORY_APP_PRIVATE_KEY, from that App
+  - secret CLAUDE_CODE_OAUTH_TOKEN
+  - the label agent:review (nothing else can create the label that starts a run)
+```
+
+## Put the factory into a repo
+
+1. **Build `fragua`.** There is no release yet, so build it from source. You need Go 1.24 and
+   read access to this private repo.
+
+   ```bash
+   git clone https://github.com/matiinchauspe/fragua.git
+   cd fragua && go build -o fragua ./cmd/fragua
+   ```
+
+2. **Declare the repo's Gates.** The target repo needs `.crisol/config.toml` with
+   `gates = [...]`: the commands that prove a change. Without them `install` refuses, because the
+   review would push fixes nothing verified.
+
+3. **Install.**
+
+   ```bash
+   ./fragua install --repo ../my-repo --version <yunque-sha> --check-name "<job name>"
+   ```
+
+   - `--version` is the Yunque commit the skills are vendored from.
+   - `--check-name` is the repo's required pull-request check, the way the check-runs API names
+     it: the job's `name:`, else its id, plus any matrix suffix (`build (ubuntu-latest, 20)`).
+     It is not the "Workflow / job" label in GitHub's checks list. `fragua` asks for it when you
+     leave it out.
+
+4. **Set up the repo on GitHub**, with what `install` prints: install the `fragua-bot` App, add
+   the `FACTORY_APP_ID`, `FACTORY_APP_PRIVATE_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` secrets, and
+   create the `agent:review` label.
+
+5. **Commit what `install` wrote, and merge it.** The run takes its task code from the pull
+   request's base branch, so it refuses until the install is on that branch.
+
+6. **Add `agent:review` to a pull request.**
+
+## What it does
+
+`fragua install --repo` writes the task's code and its workflow together, and never touches the
+repo's `package.json` or `tsconfig.json`:
+
+```text
+<repo>/
+├─ .agents/skills/                  Yunque's yun-review-work + _yun-shared, at --version
+├─ .claude/skills -> .agents/skills
+├─ .crisol/agent-workflows/review/  the task's code (its tests stay in this repo)
+├─ .github/workflows/agent-review.yml
+└─ .fragua/lock                     the Yunque sha, the fragua version, the skills and the tasks
+```
+
+When `agent:review` is added, the workflow:
+
+- waits for the `--check-name` check to pass at the pull request's head;
+- hands the agent only text written by people with write access to the repo;
+- runs Crisol on the runner, with Yunque's `yun-review-work` as the method;
+- pushes the agent's fixes with a lease, so a push of yours made meanwhile wins;
+- posts a review whose verdict is **APPROVED** or **ESCALATED**, and asks for a human on ESCALATED.
+
+The agent's step never holds a GitHub token, and nothing merges automatically.
+
+The binary embeds the task code, the workflow template and the pinned Crisol version. The runner
+downloads that Crisol release and checks it against `checksums-linux.txt`. A repo moves to a new
+version only when you run `install` again.
+
+## The family
+
+La Fragua groups the tools `fragua` installs:
+
+- [Yunque](https://github.com/matiinchauspe/yunque), the agent skills that shape the work;
+- [Crisol](https://github.com/matiinchauspe/crisol), which runs one task in isolation and returns
+  one branch;
+- [Tenaza](https://github.com/matiinchauspe/tenaza), which supervises your agent sessions live.
+
+## Development
+
+```bash
+go test ./...
+bun test tasks
+```
+
+CI runs both on every pull request. Pushing a `v*` tag builds `fragua` for macOS and Linux on
+arm64 and amd64, and publishes a release only if both suites pass.
+
+## Contributing
+
+This repo does not accept outside contributions yet.
+
+## License
+
+[MIT](LICENSE)
