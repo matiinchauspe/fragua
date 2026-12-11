@@ -12,6 +12,10 @@ args=("$@")
 for ((i = 0; i < \${#args[@]}; i++)); do
   [ "\${args[i]}" = "--jq" ] && jq_expr="\${args[i+1]}"
 done
+n=$(( $(wc -l < "$FIXTURES/calls.log" 2>/dev/null || echo 0) + 1 ))
+echo "$*" >> "$FIXTURES/calls.log"
+failure=$(sed -n "\${n}p" "$FIXTURES/failures" 2>/dev/null || true)
+if [ -n "$failure" ]; then echo "$failure" >&2; exit 1; fi
 case "$1 $2" in
   api\\ --paginate)
     case "$3" in
@@ -165,5 +169,47 @@ describe("the check poll", () => {
     expect(r.code).toBe(1);
     expect(r.reason).toContain("no check run is named `review`");
     expect(r.reason).not.toContain("are: lint, review");
+  });
+});
+
+describe("the check poll under a failing gh", () => {
+  const CHECK_RUNS_CALL = "`gh api repos/o/r/commits/abc123/check-runs?per_page=100`";
+  // One stderr line per gh call, in order; the calls after the last line succeed.
+  const failing = (...stderr: string[]) => writeFileSync(path.join(root, "failures"), `${stderr.join("\n")}\n`);
+  const attempts = () => readFileSync(path.join(root, "calls.log"), "utf8").trim().split("\n").length;
+
+  test("one transient failure, then success, waits as normal", () => {
+    failing("gh: Server Error (HTTP 502)");
+    const r = poll([run("build", 1, "completed", "success")], { POLL_SECONDS: "0" });
+    expect(r.code).toBe(0);
+    expect(attempts()).toBe(2);
+  });
+
+  test("three transient failures in a row block with a reason naming the failed call", () => {
+    failing(
+      "error connecting to api.github.com",
+      "gh: Service Unavailable (HTTP 503)",
+      "gh: API rate limit exceeded for installation ID 1. (HTTP 403)",
+    );
+    const r = poll([run("build", 1, "completed", "success")], { POLL_SECONDS: "0" });
+    expect(r.code).toBe(1);
+    expect(attempts()).toBe(3);
+    expect(r.reason).toContain(`${CHECK_RUNS_CALL} failed 3 times in a row`);
+  });
+
+  test("a non-transient failure blocks on the first attempt", () => {
+    failing("gh: Not Found (HTTP 404)");
+    const r = poll([run("build", 1, "completed", "success")], { POLL_SECONDS: "0" });
+    expect(r.code).toBe(1);
+    expect(attempts()).toBe(1);
+    expect(r.reason).toContain(`${CHECK_RUNS_CALL} failed`);
+  });
+
+  test("the retries never extend the wait past the deadline", () => {
+    failing("gh: Bad Gateway (HTTP 502)", "gh: Bad Gateway (HTTP 502)", "gh: Bad Gateway (HTTP 502)");
+    const r = poll([run("build", 1, "completed", "success")], { WAIT_SECONDS: "1", POLL_SECONDS: "30" });
+    expect(r.code).toBe(1);
+    expect(r.seconds).toBeLessThan(5);
+    expect(r.reason).toContain(`${CHECK_RUNS_CALL} failed`);
   });
 });

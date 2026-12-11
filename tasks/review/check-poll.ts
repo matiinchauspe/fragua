@@ -46,21 +46,51 @@ function readEnv(): PollEnv {
   };
 }
 
-function ghPaginate<T>(url: string, jq: string): T[] {
-  const proc = Bun.spawnSync(["gh", "api", "--paginate", url, "--jq", jq], { stdout: "pipe", stderr: "inherit" });
-  if (proc.exitCode !== 0) throw new Error(`\`gh api ${url}\` failed`);
-  return proc.stdout
-    .toString()
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as T);
+const now = () => Math.floor(Date.now() / 1000);
+
+const ATTEMPTS = 3;
+
+class GhFailed extends Error {}
+
+// gh exits 1 for every API error, so its stderr is all that tells a passing outage from a real one.
+function transient(stderr: string): boolean {
+  return /HTTP (5\d\d|429)\b|rate limit|error connecting to|dial tcp|connection (reset|refused)|i\/o timeout|TLS handshake timeout|unexpected EOF/i.test(stderr);
 }
 
-const now = () => Math.floor(Date.now() / 1000);
+async function ghPaginate<T>(url: string, jq: string, deadline: number, backoffSeconds: number): Promise<T[]> {
+  for (let attempt = 1; ; attempt++) {
+    const proc = Bun.spawnSync(["gh", "api", "--paginate", url, "--jq", jq], { stdout: "pipe", stderr: "pipe" });
+    const stderr = proc.stderr.toString();
+    process.stderr.write(stderr);
+    if (proc.exitCode === 0) {
+      return proc.stdout
+        .toString()
+        .split("\n")
+        .filter((line) => line.trim() !== "")
+        .map((line) => JSON.parse(line) as T);
+    }
+    const wait = backoffSeconds * 2 ** (attempt - 1);
+    if (!transient(stderr) || attempt === ATTEMPTS || now() + wait > deadline) {
+      throw new GhFailed(`\`gh api ${url}\` failed${attempt > 1 ? ` ${attempt} times in a row` : ""}`);
+    }
+    await Bun.sleep(wait * 1000);
+  }
+}
 
 const FAIL = 1;
 
 export async function pollCheck(env: PollEnv): Promise<number> {
+  try {
+    return await waitForCheck(env);
+  } catch (error) {
+    if (!(error instanceof GhFailed)) throw error;
+    writeOutcome(env.outDir, { reason: error.message });
+    console.log(`::error::${error.message}`);
+    return FAIL;
+  }
+}
+
+async function waitForCheck(env: PollEnv): Promise<number> {
   const { repo, headSha, checkName } = env;
   const reason = (text: string) => writeOutcome(env.outDir, { reason: text });
   const start = now();
@@ -68,6 +98,7 @@ export async function pollCheck(env: PollEnv): Promise<number> {
   const graceEnd = start + env.graceSeconds;
   const ownRun = `/actions/runs/${env.githubRunId}/`;
   let names = "";
+  const gh = <T>(url: string, jq: string) => ghPaginate<T>(url, jq, deadline, env.pollSeconds);
 
   const missing = (): number => {
     reason(`no check run is named \`${checkName}\` at \`${headSha}\`; the check runs there are: ${names || "none"}`);
@@ -76,7 +107,7 @@ export async function pollCheck(env: PollEnv): Promise<number> {
   };
 
   for (;;) {
-    const all = ghPaginate<CheckRun>(
+    const all = await gh<CheckRun>(
       `repos/${repo}/commits/${headSha}/check-runs?per_page=100`,
       ".check_runs[] | {name, status, conclusion, id, details_url, suite: .check_suite.id}",
     );
@@ -105,10 +136,10 @@ export async function pollCheck(env: PollEnv): Promise<number> {
         // A `needs:` job has no check run until its dependency completes, so absence is not final
         // while a suite is alive. Suites with no check runs are ignored: an app that never reports
         // stays queued forever.
-        const alive = ghPaginate<CheckSuite>(
+        const alive = (await gh<CheckSuite>(
           `repos/${repo}/commits/${headSha}/check-suites?per_page=100`,
           ".check_suites[] | {id, status, latest_check_runs_count}",
-        ).filter((s) => s.id !== ownSuite && s.status !== "completed" && (s.latest_check_runs_count ?? 0) > 0).length;
+        )).filter((s) => s.id !== ownSuite && s.status !== "completed" && (s.latest_check_runs_count ?? 0) > 0).length;
         if (active === 0 && alive === 0 && (completed > 0 || now() >= graceEnd)) return missing();
         break;
       }
