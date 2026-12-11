@@ -10,6 +10,7 @@ interface InputsEnv {
   prNumber: string;
   baseRef: string;
   headSha: string;
+  prDir: string;
   outDir: string;
   inputsDir: string;
   retrySeconds: number;
@@ -27,14 +28,15 @@ function readEnv(): InputsEnv {
     prNumber: required("PR_NUMBER"),
     baseRef: required("BASE_REF"),
     headSha: required("HEAD_SHA"),
+    prDir: required("PR_DIR"),
     outDir: required("RUNNER_TEMP"),
     inputsDir: path.join(required("RUNNER_TEMP"), "review-inputs"),
     retrySeconds: Number(process.env.RETRY_SECONDS ?? "20"),
   };
 }
 
-function run(command: string[], quiet = false): string | null {
-  const proc = Bun.spawnSync(command, { stdout: "pipe", stderr: quiet ? "ignore" : "inherit" });
+function run(command: string[], { quiet = false, cwd }: { quiet?: boolean; cwd?: string } = {}): string | null {
+  const proc = Bun.spawnSync(command, { cwd, stdout: "pipe", stderr: quiet ? "ignore" : "inherit" });
   return proc.exitCode === 0 ? proc.stdout.toString() : null;
 }
 
@@ -150,7 +152,7 @@ function fetchRaw(env: InputsEnv): RawInputs {
   const number = /\b(?:closes|fixes|resolves) #(\d+)/i.exec(pr.body ?? "")?.[1];
   let ticket: RawInputs["ticket"] = null;
   if (number !== undefined) {
-    const issue = run(["gh", "api", `repos/${repo}/issues/${number}`], true);
+    const issue = run(["gh", "api", `repos/${repo}/issues/${number}`], { quiet: true });
     ticket = { number: Number(number), issue: issue === null ? null : (JSON.parse(issue) as RawIssue) };
   }
 
@@ -158,7 +160,7 @@ function fetchRaw(env: InputsEnv): RawInputs {
 }
 
 function permissionOf(repo: string, login: string): string | null {
-  const out = run(["gh", "api", `repos/${repo}/collaborators/${login}/permission`, "--jq", ".permission"], true);
+  const out = run(["gh", "api", `repos/${repo}/collaborators/${login}/permission`, "--jq", ".permission"], { quiet: true });
   return out === null ? null : out.trim();
 }
 
@@ -168,7 +170,7 @@ export function prefetchInputs(env: InputsEnv): void {
   mkdirSync(env.inputsDir, { recursive: true });
   const write = (name: string, text: string) => writeFileSync(path.join(env.inputsDir, name), text);
 
-  const diff = run(["git", "diff", "--no-color", `origin/${env.baseRef}...${env.headSha}`]);
+  const diff = run(["git", "diff", "--no-color", `origin/${env.baseRef}...${env.headSha}`], { cwd: env.prDir });
   if (diff === null) throw new Error("`git diff` failed");
   write("diff.patch", orNone(diff, "the pull request changes nothing"));
 

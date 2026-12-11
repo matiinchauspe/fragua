@@ -130,9 +130,10 @@ describe("the review workflow", () => {
     expect(step(poll)).toContain('run: bun "$BASE_DIR/.crisol/agent-workflows/review/check-poll.ts"');
   });
 
-  test("the prefetch runs its entry from the base checkout, in the PR checkout, and holds no logic of its own", () => {
+  test("the prefetch runs its entry from the base checkout, names the PR checkout instead of running in it, and holds no logic of its own", () => {
     const prefetch = step("Prefetch the review inputs");
-    expect(prefetch).toContain("working-directory: pr");
+    expect(prefetch).not.toContain("working-directory");
+    expect(prefetch).toContain("PR_DIR: ${{ github.workspace }}/pr");
     expect(prefetch).toContain('run: bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"');
     const names = stepNames();
     expect(names.indexOf("Prefetch the review inputs")).toBeGreaterThan(names.indexOf("Set up Bun"));

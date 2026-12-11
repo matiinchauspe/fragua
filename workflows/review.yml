@@ -123,9 +123,10 @@ jobs:
         run: bun "$BASE_DIR/.crisol/agent-workflows/review/check-poll.ts"
 
       - name: Prefetch the review inputs
-        working-directory: pr
+        # Not in `pr`: a preload in the PR's bunfig.toml would run first and crash this entry.
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_DIR: ${{ github.workspace }}/pr
         run: bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"
 
       - name: Install Claude Code and Crisol
