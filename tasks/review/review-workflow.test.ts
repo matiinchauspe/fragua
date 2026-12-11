@@ -16,22 +16,6 @@ function step(name: string, source = text): string {
 
 const stepNames = (source = text) => [...source.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
 
-const indentOf = (line: string) => line.length - line.trimStart().length;
-
-function runCommands(stepText: string): string {
-  const lines = stepText.split("\n");
-  const at = lines.findIndex((l) => /^\s*run:/.test(l));
-  if (at < 0) return "";
-  const inline = lines[at].replace(/^\s*run:\s*/, "");
-  if (!/^[|>][-+]?\s*$/.test(inline)) return inline;
-  const body: string[] = [];
-  for (const line of lines.slice(at + 1)) {
-    if (line.trim() !== "" && indentOf(line) <= indentOf(lines[at])) break;
-    if (!/^\s*#/.test(line)) body.push(line);
-  }
-  return body.join("\n");
-}
-
 function script(name: string): string {
   const lines = step(name).split("\n");
   const at = lines.findIndex((l) => l.trim() === "run: |");
@@ -74,46 +58,65 @@ const REVIEW_DIR = ".crisol/agent-workflows/review";
 const invokedEntries = (source = text) => [...source.matchAll(/bun "\$BASE_DIR\/\.crisol\/agent-workflows\/review\/([^"]+)"/g)].map((m) => m[1]);
 const INSTALL = [".fragua/lock", ".agents/skills/yun-review-work/SKILL.md"];
 
-const BUN_CALL = /(?<![\w./-])bunx?(?=\s|$)/g;
-const CANONICAL_ENTRY = /^bun "\$BASE_DIR\/\.crisol\/agent-workflows\/review\/[^"/]+"/;
-const CD_INTO_PR = /(?<![\w-])(?:cd|pushd)\s+["']?(?:\.\/)?(?:pr|\$\{?PR_DIR\}?|\$\{?GITHUB_WORKSPACE\}?\/pr|\$\{\{\s*github\.workspace\s*\}\}\/pr)(?=[/"'\s;&|)]|$)/;
+type Env = Record<string, unknown> | undefined;
+type Defaults = { run?: Record<string, unknown> } | undefined;
+type Step = { name?: string; run?: string; shell?: string; "working-directory"?: string; env?: Env };
+type Workflow = { env?: Env; defaults?: Defaults; jobs: Record<string, { env?: Env; defaults?: Defaults; steps?: Step[] }> };
+
+// The installed workflow is a template: its @@PLACEHOLDERS@@ are not valid YAML until `fragua install` fills them.
+const parseWorkflow = (source: string) => Bun.YAML.parse(source.replace(/@@\w+@@/g, "placeholder")) as Workflow;
+
+const BUN_CALL = /(?:^|(?<=[\s;&|(`'"\/=]))bunx?(?=[\s;&|)`'"]|$)|\$\{\{[^}]*\bbun-path\b[^}]*\}\}/gm;
+const CANONICAL_ENTRY = /^bun "\$BASE_DIR\/\.crisol\/agent-workflows\/review\/[\w-]+\.ts"(?=\s|$)/;
+const CHANGES_DIRECTORY = /(?<![\w-])(?:cd|pushd)(?![\w-])|(?<![\w-])env\b[^\n;&|]*?\s(?:-C|--chdir)/;
+const SETS_BUN_VARIABLE = /(?<![\w${])BUN_\w*=/;
+const SETS_BASE_DIR = /(?<![\w${])BASE_DIR=/;
 
 function entryCwdViolations(source: string): string[] {
   const violations: string[] = [];
-  const lines = source.split("\n");
-  lines.forEach((line, at) => {
-    if (!/^\s*defaults:\s*$/.test(line)) return;
-    const block = lines.slice(at + 1);
-    const end = block.findIndex((l) => l.trim() !== "" && indentOf(l) <= indentOf(line));
-    if (block.slice(0, end < 0 ? undefined : end).some((l) => /^\s*working-directory:/.test(l))) {
-      violations.push(`the defaults at line ${at + 1} set a working directory for every step`);
-    }
-  });
-  const entrySteps = stepNames(source).filter((name) => invokedEntries(step(name, source)).length > 0);
-  if (entrySteps.length !== invokedEntries(source).length) violations.push("a step runs more than one task entry");
-  for (const name of stepNames(source)) {
-    const commands = runCommands(step(name, source));
-    const calls = [...commands.matchAll(BUN_CALL)];
-    if (calls.length === 0) continue;
-    if (step(name, source).includes("working-directory")) violations.push(`"${name}" starts in a working directory of its own`);
-    if (CD_INTO_PR.test(commands)) violations.push(`"${name}" runs bun after a cd into the PR checkout`);
-    for (const call of calls) {
-      if (!CANONICAL_ENTRY.test(commands.slice(call.index))) {
-        violations.push(`"${name}" calls bun outside the canonical entry form: ${commands.slice(call.index).split("\n")[0]}`);
+  const workflow = parseWorkflow(source);
+  const scoped = (scope: string, env: Env, defaults: Defaults) => {
+    if (defaults?.run?.["working-directory"] !== undefined) violations.push(`${scope} defaults set a working directory for every step`);
+    for (const key of Object.keys(env ?? {}).filter((key) => key.startsWith("BUN_"))) violations.push(`${scope} env sets ${key}`);
+  };
+  scoped("the workflow", workflow.env, workflow.defaults);
+  if (workflow.env && "BASE_DIR" in workflow.env) violations.push("the workflow env sets BASE_DIR, which only the job's env may set");
+  for (const [id, job] of Object.entries(workflow.jobs)) {
+    scoped(`job "${id}"`, job.env, job.defaults);
+    (job.steps ?? []).forEach((step, at) => {
+      const label = step.name ? `"${step.name}"` : `step ${at + 1} of job "${id}"`;
+      scoped(label, step.env, undefined);
+      if (step.env && "BASE_DIR" in step.env) violations.push(`${label} env sets BASE_DIR, which only the job's env may set`);
+      const lines = (step.run ?? "").split("\n").filter((line) => !/^\s*#/.test(line));
+      const commands = lines.join("\n");
+      if (SETS_BUN_VARIABLE.test(commands)) violations.push(`${label} sets a BUN_ variable in its run`);
+      if (SETS_BASE_DIR.test(commands)) violations.push(`${label} sets BASE_DIR in its run, which only the job's env may set`);
+      const calls = lines.flatMap((line) => [...line.matchAll(BUN_CALL)].map((call) => ({ line, at: call.index })));
+      if (calls.length === 0) return;
+      for (const key of ["working-directory", "shell"] as const) if (step[key] !== undefined) violations.push(`${label} sets ${key}, and it runs bun`);
+      if (CHANGES_DIRECTORY.test(commands)) violations.push(`${label} changes directory, and it runs bun`);
+      for (const { line, at } of calls) {
+        const call = line.trimStart();
+        if (at !== line.length - call.length || !CANONICAL_ENTRY.test(call)) violations.push(`${label} calls bun outside the canonical entry form: ${call}`);
       }
-    }
+      if (calls.length > 1) violations.push(`${label} runs more than one task entry`);
+    });
   }
   return violations;
 }
 
 function edited(from: string, to: string): string {
-  if (!text.includes(from)) throw new Error(`workflows/review.yml no longer carries: ${from}`);
+  const found = text.split(from).length - 1;
+  if (found !== 1) throw new Error(`workflows/review.yml carries ${found} copies of: ${from}`);
   return text.replace(from, to);
 }
 
-const PREFETCH_RUN = '        run: bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"';
+const ENTRY = 'bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"';
+const PREFETCH_RUN = `        run: ${ENTRY}`;
 const prefetchRunning = (...commands: string[]) =>
   edited(PREFETCH_RUN, ["        run: |", ...commands.map((c) => `          ${c}`)].join("\n"));
+const PREFETCH_STEP = ["      - name: Prefetch the review inputs", "        env:", "          GH_TOKEN: ${{ github.token }}", "          PR_DIR: ${{ github.workspace }}/pr", PREFETCH_RUN, ""].join("\n");
+const prefetchAs = (...lines: string[]) => edited(PREFETCH_STEP, [...lines, ""].join("\n"));
 
 function installedBaseCheck(files: string[]): { exitCode: number; reason: string | undefined } {
   const root = mkdtempSync(path.join(tmpdir(), "installed-base-"));
@@ -163,16 +166,60 @@ describe("the review workflow", () => {
   });
 
   test("a job-level default working directory breaks that invariant", () => {
-    const fixture = edited("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    defaults:\n      run:\n        working-directory: pr\n");
-    expect(entryCwdViolations(fixture).join("\n")).toContain("defaults");
+    const runsOn = "    runs-on: ubuntu-latest\n";
+    for (const defaults of [
+      "    defaults:\n      run:\n        working-directory: pr\n",
+      "    defaults: # every step\n      run:\n        working-directory: pr # the checkout\n",
+      "    defaults: { run: { working-directory: pr } }\n",
+      "    defaults: { run: { working-directory: pr } } # the checkout\n",
+    ]) {
+      expect(entryCwdViolations(edited(runsOn, runsOn + defaults)).join("\n")).toContain("defaults");
+    }
+  });
+
+  test("a workflow-level default working directory breaks that invariant", () => {
+    for (const defaults of ["defaults:\n  run:\n    working-directory: pr\n", "defaults: { run: { working-directory: pr } } # the checkout\n"]) {
+      expect(entryCwdViolations(edited("jobs:\n", defaults + "jobs:\n")).join("\n")).toContain("defaults");
+    }
+  });
+
+  test("a working-directory or shell on any step that calls bun breaks that invariant, whatever its key order", () => {
+    const fixtures = {
+      "working-directory": [
+        prefetchAs(`      - run: ${ENTRY}`, "        working-directory: pr"),
+        prefetchAs("      - working-directory: pr", `        run: ${ENTRY}`, "        name: Prefetch the review inputs"),
+        prefetchAs(`      - { working-directory: pr, run: '${ENTRY}' }`),
+      ],
+      shell: [
+        prefetchAs("      - name: Prefetch the review inputs", "        shell: bash --noprofile --norc -eo pipefail {0}", `        run: ${ENTRY}`),
+        prefetchAs(`      - run: ${ENTRY}`, `        shell: sh -c "cd pr && bash -e {0}"`),
+      ],
+    };
+    for (const [key, list] of Object.entries(fixtures)) {
+      for (const fixture of list) expect(entryCwdViolations(fixture).join("\n")).toContain(`sets ${key}`);
+    }
   });
 
   test("a cd into the PR checkout before a bun call breaks that invariant", () => {
-    const entry = 'bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"';
     for (const cd of ["cd pr", "cd ./pr/app", 'cd "$PR_DIR"', "cd ${PR_DIR}", 'cd "$GITHUB_WORKSPACE/pr"', "pushd ${{ github.workspace }}/pr"]) {
-      expect(entryCwdViolations(prefetchRunning(cd, entry)).join("\n")).toContain("cd into the PR checkout");
-      expect(entryCwdViolations(prefetchRunning(`${cd} && ${entry}`)).join("\n")).toContain("cd into the PR checkout");
+      expect(entryCwdViolations(prefetchRunning(cd, ENTRY)).join("\n")).toContain("changes directory");
+      expect(entryCwdViolations(prefetchRunning(`${cd} && ${ENTRY}`)).join("\n")).toContain("changes directory");
     }
+  });
+
+  test("a cd, pushd or env -C to any path in a step that calls bun breaks that invariant", () => {
+    const fixtures = [
+      prefetchRunning("cd -- pr", ENTRY),
+      prefetchRunning('cd "$GITHUB_WORKSPACE"/pr', ENTRY),
+      prefetchRunning('cd "$BASE_DIR/../pr"', ENTRY),
+      prefetchRunning("dir=pr", 'cd "$dir"', ENTRY),
+      prefetchRunning("pushd /home/runner/work/app/app/pr > /dev/null", ENTRY),
+      prefetchRunning(`env -C pr ${ENTRY}`),
+      prefetchRunning(`env --chdir=pr ${ENTRY}`),
+      edited(PREFETCH_RUN, `        run: >-\n          cd pr &&\n          ${ENTRY}`),
+      edited(PREFETCH_RUN, `        run: 'cd pr && ${ENTRY}'`),
+    ];
+    for (const fixture of fixtures) expect(entryCwdViolations(fixture).join("\n")).toContain("changes directory");
   });
 
   test("a bun or bunx call outside the canonical entry form breaks that invariant", () => {
@@ -186,6 +233,50 @@ describe("the review workflow", () => {
     for (const call of calls) expect(entryCwdViolations(prefetchRunning(call)).join("\n")).toContain("canonical");
     const inScript = edited("npm install -g @anthropic-ai/claude-code", "bunx @anthropic-ai/claude-code --version");
     expect(entryCwdViolations(inScript).join("\n")).toContain("canonical");
+  });
+
+  test("a bun reached through a path, quotes, a step output or a lookup breaks that invariant", () => {
+    const args = '"$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"';
+    const calls = [
+      `~/.bun/bin/bun ${args}`,
+      `"$HOME/.bun/bin/bun" ${args}`,
+      `"bun" ${args}`,
+      `'bun' ${args}`,
+      `"\${{ steps.bun.outputs.bun-path }}" ${args}`,
+      `$(command -v bun) ${args}`,
+      'bun "$BASE_DIR/.crisol/agent-workflows/review/../../../../pr/evil.ts"',
+      `${ENTRY}; bun "$GITHUB_WORKSPACE/pr/evil.ts"`,
+    ];
+    for (const call of calls) expect(entryCwdViolations(prefetchRunning(call)).join("\n")).toContain("canonical");
+  });
+
+  test("a BUN_ variable in any env breaks that invariant", () => {
+    const fixtures = [
+      edited("          PR_DIR: ${{ github.workspace }}/pr\n" + PREFETCH_RUN, "          PR_DIR: ${{ github.workspace }}/pr\n          BUN_OPTIONS: --preload ./pr/evil.ts\n" + PREFETCH_RUN),
+      edited("        working-directory: pr\n", "        working-directory: pr\n        env: { BUN_INSTALL: ./pr }\n"),
+      edited("      BASE_DIR: ${{ github.workspace }}/base\n", "      BASE_DIR: ${{ github.workspace }}/base\n      BUN_OPTIONS: --preload ./pr/evil.ts\n"),
+      edited("jobs:\n", "env:\n  BUN_OPTIONS: --preload ./pr/evil.ts\njobs:\n"),
+      edited("jobs:\n", "env: { BUN_CONFIG_REGISTRY: https://example.test }\njobs:\n"),
+      prefetchRunning(`BUN_OPTIONS="--preload ./pr/evil.ts" ${ENTRY}`),
+      edited('>> "$GITHUB_ENV"', '>> "$GITHUB_ENV"\n          echo "BUN_OPTIONS=--preload ./pr/evil.ts" >> "$GITHUB_ENV"'),
+    ];
+    for (const fixture of fixtures) expect(entryCwdViolations(fixture).join("\n")).toContain("BUN_");
+  });
+
+  test("BASE_DIR set anywhere but the job's env breaks that invariant", () => {
+    const fixtures = [
+      edited("jobs:\n", "env:\n  BASE_DIR: ${{ github.workspace }}/pr\njobs:\n"),
+      edited("          PR_DIR: ${{ github.workspace }}/pr\n" + PREFETCH_RUN, "          PR_DIR: ${{ github.workspace }}/pr\n          BASE_DIR: ${{ github.workspace }}/pr\n" + PREFETCH_RUN),
+      edited("run: echo \"HEAD_SHA=$(git rev-parse HEAD)\" >> \"$GITHUB_ENV\"", 'run: echo "BASE_DIR=$GITHUB_WORKSPACE/pr" >> "$GITHUB_ENV"'),
+      prefetchRunning('BASE_DIR="$GITHUB_WORKSPACE/pr"', ENTRY),
+      prefetchRunning('export BASE_DIR="$GITHUB_WORKSPACE/pr"', ENTRY),
+    ];
+    for (const fixture of fixtures) expect(entryCwdViolations(fixture).join("\n")).toContain("BASE_DIR");
+  });
+
+  test("a fixture whose edit no longer applies fails instead of testing today's workflow", () => {
+    expect(() => edited("      - name: A step review.yml does not have\n", "")).toThrow("carries 0 copies");
+    expect(() => edited("        run: |\n", "")).toThrow(/carries \d+ copies/);
   });
 
   test("each entry that works in the PR checkout is handed its path", () => {
