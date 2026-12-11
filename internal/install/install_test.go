@@ -508,7 +508,7 @@ func TestNoBunLockfileIsWarnedAboutAndNotRefused(t *testing.T) {
 	for _, lock := range []string{"bun.lock", "bun.lockb"} {
 		yunque, sha := yunqueFixture(t)
 		repo := targetRepo(t)
-		os.Remove(filepath.Join(repo, "bun.lock"))
+		_ = os.Remove(filepath.Join(repo, "bun.lock"))
 		write(t, filepath.Join(repo, lock), "")
 		o := opts(repo, yunque, sha)
 		if err := Run(o); err != nil {
@@ -521,7 +521,7 @@ func TestNoBunLockfileIsWarnedAboutAndNotRefused(t *testing.T) {
 
 	yunque, sha := yunqueFixture(t)
 	repo := targetRepo(t)
-	os.Remove(filepath.Join(repo, "bun.lock"))
+	_ = os.Remove(filepath.Join(repo, "bun.lock"))
 	o := opts(repo, yunque, sha)
 	if err := Run(o); err != nil {
 		t.Fatalf("a repo with no lockfile must still install: %v", err)
