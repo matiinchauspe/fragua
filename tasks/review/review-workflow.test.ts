@@ -62,6 +62,14 @@ describe("the review workflow", () => {
     expect(at).toBeLessThan(names.indexOf("Refuse a red PR, wait for a pending one"));
   });
 
+  test("Bun is set up before the check poll, and the poll runs its entry from the base checkout", () => {
+    const names = [...text.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+    const poll = "Refuse a red PR, wait for a pending one";
+    expect(names.indexOf("Set up Bun")).toBeGreaterThanOrEqual(0);
+    expect(names.indexOf("Set up Bun")).toBeLessThan(names.indexOf(poll));
+    expect(step(poll)).toContain('run: bun "$BASE_DIR/.crisol/agent-workflows/review/check-poll.ts"');
+  });
+
   describe("Require an installed base", () => {
     let root: string;
     let base: string;

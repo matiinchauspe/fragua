@@ -3,20 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-const WORKFLOW = path.join(import.meta.dir, "..", "..", "workflows", "review.yml");
-
-function pollStep(): string {
-  const lines = readFileSync(WORKFLOW, "utf8").split("\n");
-  const start = lines.findIndex((l) => l.trim() === "- name: Refuse a red PR, wait for a pending one");
-  const end = lines.findIndex((l, i) => i > start && /^ {6}- name:/.test(l));
-  const body = lines.slice(start, end);
-  const run = body.findIndex((l) => l.trim() === "run: |");
-  if (start < 0 || run < 0) throw new Error("the check poll step was not found in workflows/review.yml");
-  return body
-    .slice(run + 1)
-    .map((l) => l.slice(10))
-    .join("\n");
-}
+const ENTRY = path.join(import.meta.dir, "check-poll.ts");
 
 const FAKE_GH = `#!/usr/bin/env bash
 set -euo pipefail
@@ -63,7 +50,7 @@ function poll(checkRuns: unknown[], env: Record<string, string> = {}, suites: un
   writeFileSync(path.join(root, "check-runs.json"), JSON.stringify({ check_runs: checkRuns }));
   writeFileSync(path.join(root, "check-suites.json"), JSON.stringify({ check_suites: suites }));
   const started = Date.now();
-  const proc = Bun.spawnSync(["bash", "-c", pollStep()], {
+  const proc = Bun.spawnSync(["bun", ENTRY], {
     stdout: "pipe",
     stderr: "pipe",
     env: {
