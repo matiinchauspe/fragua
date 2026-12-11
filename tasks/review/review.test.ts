@@ -430,4 +430,27 @@ describe("review.ts", () => {
     expect(calls[0]![0]).toContain('"--model", MODEL');
     expect(source.match(/crisol",\s*"run"/g)).toHaveLength(1);
   });
+
+  test("started outside the PR checkout, it runs Crisol and the Gates in the checkout --cwd names", () => {
+    // Through the CLI the default install runs (no install: [] as in run()), and bun install needs a package.json.
+    writeFileSync(path.join(repo, "package.json"), "{}\n");
+    sh(repo, "add", "package.json");
+    sh(repo, "commit", "-qm", "package");
+    env.HEAD_SHA = sh(repo, "rev-parse", "HEAD");
+    env.FAKE_STATUS = "not-converged";
+    fixes(GOOD(1), BAD);
+    const elsewhere = path.join(root, "elsewhere");
+    sh(root, "clone", "-q", path.join(root, "origin.git"), elsewhere);
+
+    const entry = Bun.spawnSync(
+      ["bun", path.join(import.meta.dir, "review.ts"), "--inputs", inputs, "--out", out, "--skill", skill, "--lock", path.join(repo, ".fragua/lock"), "--cwd", repo],
+      { cwd: elsewhere, env, stdout: "pipe", stderr: "pipe" },
+    );
+
+    expect(entry.exitCode).toBe(1);
+    const [good] = sh(repo, "rev-list", "--reverse", `${env.HEAD_SHA}..crisol/r1`).split("\n");
+    expect(outcome().tip).toBe(good);
+    expect(reason()).toContain("(`! grep -q BROKEN src.txt` failed)");
+    expect(sh(elsewhere, "branch", "--list", "crisol/r1")).toBe("");
+  });
 });

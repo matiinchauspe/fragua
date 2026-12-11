@@ -215,11 +215,10 @@ describe("review inputs", () => {
     expect(prBody).toBe("the pull request body omitted: its author does not have write access\n");
   });
 
-  test("a PR checkout whose bunfig.toml preloads a file that throws still gets its inputs written", () => {
-    writeFileSync(path.join(prDir, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
-    writeFileSync(path.join(prDir, "preload.ts"), 'throw new Error("the PR\'s preload ran");\n');
+  test("the diff is taken in PR_DIR, not in the cwd", () => {
+    prefetch("body");
 
-    expect(prefetch("body").prBody).toBe("body\n");
+    expect(readFileSync(path.join(tmp, "review-inputs", "diff.patch"), "utf8")).toContain("diff --git a/f b/f");
   });
 
   test("a PR body by an author with write access is written in full", () => {

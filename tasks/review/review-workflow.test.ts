@@ -55,7 +55,7 @@ const PUBLISH_STEPS = ["Publish the Outcome", "Block when the base cannot publis
 const publishing = (state: RunState) => PUBLISH_STEPS.filter((name) => runs(name, state));
 
 const REVIEW_DIR = ".crisol/agent-workflows/review";
-const invokedEntries = () => [...text.matchAll(/bun "\$BASE_DIR\/\.crisol\/agent-workflows\/review\/([^"]+)"/g)].map((m) => m[1]);
+const invokedEntries = (source = text) => [...source.matchAll(/bun "\$BASE_DIR\/\.crisol\/agent-workflows\/review\/([^"]+)"/g)].map((m) => m[1]);
 const INSTALL = [".fragua/lock", ".agents/skills/yun-review-work/SKILL.md"];
 
 function installedBaseCheck(files: string[]): { exitCode: number; reason: string | undefined } {
@@ -101,14 +101,16 @@ describe("the review workflow", () => {
     for (const line of uses) expect(line).toContain("$BASE_DIR/");
   });
 
-  test("the review keeps the PR checkout as its working directory, where the Gates are read", () => {
-    expect(step("Review the pull request")).toContain("working-directory: pr");
+  test("no step that runs a task entry starts in a working directory of its own", () => {
+    const entrySteps = stepNames().filter((name) => invokedEntries(step(name)).length > 0);
+    expect(entrySteps).toHaveLength(invokedEntries().length);
+    expect(entrySteps.filter((name) => step(name).includes("working-directory"))).toEqual([]);
   });
 
-  test("publish names the PR checkout instead of running in it, so Bun never loads the PR's config with the publish token", () => {
-    const publish = step("Publish the Outcome");
-    expect(publish).not.toContain("working-directory");
-    expect(publish).toContain("PR_DIR: ${{ github.workspace }}/pr");
+  test("each entry that works in the PR checkout is handed its path", () => {
+    expect(step("Prefetch the review inputs")).toContain("PR_DIR: ${{ github.workspace }}/pr");
+    expect(step("Review the pull request")).toContain('--cwd "$GITHUB_WORKSPACE/pr"');
+    expect(step("Publish the Outcome")).toContain("PR_DIR: ${{ github.workspace }}/pr");
   });
 
   test("the skill is read from the base checkout", () => {
@@ -130,11 +132,8 @@ describe("the review workflow", () => {
     expect(step(poll)).toContain('run: bun "$BASE_DIR/.crisol/agent-workflows/review/check-poll.ts"');
   });
 
-  test("the prefetch runs its entry from the base checkout, names the PR checkout instead of running in it, and holds no logic of its own", () => {
-    const prefetch = step("Prefetch the review inputs");
-    expect(prefetch).not.toContain("working-directory");
-    expect(prefetch).toContain("PR_DIR: ${{ github.workspace }}/pr");
-    expect(prefetch).toContain('run: bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"');
+  test("the prefetch runs its entry from the base checkout and holds no logic of its own", () => {
+    expect(step("Prefetch the review inputs")).toContain('run: bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"');
     const names = stepNames();
     expect(names.indexOf("Prefetch the review inputs")).toBeGreaterThan(names.indexOf("Set up Bun"));
   });

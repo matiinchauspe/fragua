@@ -109,6 +109,8 @@ jobs:
         run: echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Set up Bun
+        # No step starts a Bun entry in `pr`: Bun would load the PR's bunfig.toml and .env, and a
+        # preload that needs node_modules or app env would crash the entry before it writes a reason.
         id: bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -123,7 +125,6 @@ jobs:
         run: bun "$BASE_DIR/.crisol/agent-workflows/review/check-poll.ts"
 
       - name: Prefetch the review inputs
-        # Not in `pr`: a preload in the PR's bunfig.toml would run first and crash this entry.
         env:
           GH_TOKEN: ${{ github.token }}
           PR_DIR: ${{ github.workspace }}/pr
@@ -154,8 +155,7 @@ jobs:
         id: review
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        working-directory: pr
-        run: bun "$BASE_DIR/.crisol/agent-workflows/review/review.ts" --inputs "$RUNNER_TEMP/review-inputs" --out "$RUNNER_TEMP" --lock "$BASE_DIR/.fragua/lock" --skill "$BASE_DIR/.agents/skills/yun-review-work/SKILL.md"
+        run: bun "$BASE_DIR/.crisol/agent-workflows/review/review.ts" --cwd "$GITHUB_WORKSPACE/pr" --inputs "$RUNNER_TEMP/review-inputs" --out "$RUNNER_TEMP" --lock "$BASE_DIR/.fragua/lock" --skill "$BASE_DIR/.agents/skills/yun-review-work/SKILL.md"
 
       - name: Keep the Crisol log
         # The only record of how many turns Crisol gave the agent, and why.
@@ -179,7 +179,6 @@ jobs:
           permission-pull-requests: write
 
       - name: Publish the Outcome
-        # Not in `pr`: Bun would load the PR's bunfig.toml and .env while holding the publish token.
         if: always() && steps.publish-token.outcome == 'success' && steps.bun.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') != ''
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}

@@ -218,10 +218,10 @@ export async function review(options: ReviewOptions): Promise<number> {
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({ options: { inputs: { type: "string" }, out: { type: "string" }, lock: { type: "string" }, skill: { type: "string" } } });
-  if (values.inputs === undefined || values.out === undefined || values.skill === undefined) {
-    console.error("Usage: bun review.ts --inputs <dir> --out <dir> --skill <path> [--lock <path>]");
+  const { values } = parseArgs({ options: { inputs: { type: "string" }, out: { type: "string" }, lock: { type: "string" }, skill: { type: "string" }, cwd: { type: "string" } } });
+  if (values.inputs === undefined || values.out === undefined || values.skill === undefined || values.cwd === undefined) {
+    console.error("Usage: bun review.ts --inputs <dir> --out <dir> --skill <path> --cwd <pr checkout> [--lock <path>]");
     process.exit(2);
   }
-  process.exit(await review({ inputsDir: values.inputs, outDir: values.out, env: process.env, cwd: process.cwd(), lockPath: values.lock, skillPath: values.skill }));
+  process.exit(await review({ inputsDir: values.inputs, outDir: values.out, env: process.env, cwd: path.resolve(values.cwd), lockPath: values.lock, skillPath: values.skill }));
 }
