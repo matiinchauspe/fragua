@@ -95,7 +95,7 @@ describe("the check poll", () => {
     expect(r.code).toBe(1);
     expect(r.seconds).toBeLessThan(5);
     expect(r.reason).toContain("no check run is named `build`");
-    expect(r.reason).toContain("lint, test (ubuntu-latest, 20)");
+    expect(r.reason).toEndWith("the check runs there are: `lint`, `test (ubuntu-latest, 20)`");
   });
 
   test("a missing name keeps waiting past the grace while a needs:-style check is in progress, then fails as missing at the ceiling", () => {
@@ -168,7 +168,21 @@ describe("the check poll", () => {
     const r = poll([run("review", 9, "in_progress", null, 999), run("lint", 1, "completed", "success")], { CHECK_NAME: "review" });
     expect(r.code).toBe(1);
     expect(r.reason).toContain("no check run is named `review`");
-    expect(r.reason).not.toContain("are: lint, review");
+    expect(r.reason).toEndWith("the check runs there are: `lint`");
+  });
+});
+
+describe("check-run names in the reason", () => {
+  test("each name reaches the reason as inert inline code, with control characters removed", () => {
+    const names = ["[x](http://evil.example)", "@someone", "**bold**", "a`b", "line\nbreak", "`tick", "x``y"];
+    const r = poll(names.map((name, i) => run(name, i + 1, "completed", "success")));
+    expect(r.code).toBe(1);
+    expect(r.reason).toEndWith("the check runs there are: `**bold**`, `@someone`, `[x](http://evil.example)`, `` `tick ``, ``a`b``, `linebreak`, ```x``y```");
+  });
+
+  test("a CHECK_NAME carrying a backtick cannot close its span", () => {
+    const r = poll([run("lint", 1, "completed", "success")], { CHECK_NAME: "a`b" });
+    expect(r.reason).toStartWith("no check run is named ``a`b`` at `abc123`");
   });
 });
 

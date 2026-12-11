@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { writeOutcome } from "./outcome";
+import { code, missingCheckReason, writeOutcome } from "./outcome";
 
 interface CheckRun {
   name: string;
@@ -97,12 +97,13 @@ async function waitForCheck(env: PollEnv): Promise<number> {
   const deadline = start + env.waitSeconds;
   const graceEnd = start + env.graceSeconds;
   const ownRun = `/actions/runs/${env.githubRunId}/`;
-  let names = "";
+  let names: string[] = [];
   const gh = <T>(url: string, jq: string) => ghPaginate<T>(url, jq, deadline, env.pollSeconds);
 
   const missing = (): number => {
-    reason(`no check run is named \`${checkName}\` at \`${headSha}\`; the check runs there are: ${names || "none"}`);
-    console.log(`::error::no check run named '${checkName}' at ${headSha}; the check runs there are: ${names || "none"}`);
+    reason(missingCheckReason(checkName, headSha, names));
+    const listed = names.map((name) => name.replace(/[\x00-\x1f]/g, " ")).join(", ") || "none";
+    console.log(`::error::no check run named '${checkName}' at ${headSha}; the check runs there are: ${listed}`);
     return FAIL;
   };
 
@@ -122,7 +123,7 @@ async function waitForCheck(env: PollEnv): Promise<number> {
     const active = others.filter((c) => c.status !== "completed").length;
     const completed = others.filter((c) => c.status === "completed").length;
     const ownSuite = all.find(isOwn)?.suite ?? 0;
-    names = [...new Set(runs.map((c) => c.name.replace(/[\x00-\x1f]/g, " ")))].sort().join(", ");
+    names = [...new Set(runs.map((c) => c.name))].sort();
 
     switch (conclusion) {
       case "success":
@@ -144,14 +145,14 @@ async function waitForCheck(env: PollEnv): Promise<number> {
         break;
       }
       default:
-        reason(`\`${checkName}\` is red at \`${headSha}\`; fix it and re-add \`agent:review\``);
+        reason(`${code(checkName)} is red at ${code(headSha)}; fix it and re-add \`agent:review\``);
         console.log(`::error::'${checkName}' is ${conclusion} at ${headSha}`);
         return FAIL;
     }
 
     if (now() >= deadline) {
       if (conclusion === "none") return missing();
-      reason(`\`${checkName}\` did not finish within ${Math.floor(env.waitSeconds / 60)} minutes at \`${headSha}\`; re-add \`agent:review\` once it has`);
+      reason(`${code(checkName)} did not finish within ${Math.floor(env.waitSeconds / 60)} minutes at ${code(headSha)}; re-add \`agent:review\` once it has`);
       console.log(`::error::'${checkName}' still ${conclusion} at ${headSha}`);
       return FAIL;
     }
