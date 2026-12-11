@@ -69,17 +69,28 @@ jobs:
           persist-credentials: false
 
       - name: Require an installed base
-        # Hits the install PR itself and any PR whose base was never installed; without this check
-        # the run fails later with no stated reason.
+        # Later steps run these entries from the base checkout, not the PR; without them the run
+        # fails there with no stated reason.
         run: |
           set -euo pipefail
+          block() {
+            jq -n --arg reason "$1" '{reason: $reason}' > "$RUNNER_TEMP/outcome.json"
+            echo "::error::$2"
+            exit 1
+          }
           for found in "$BASE_DIR/.crisol/agent-workflows/review" "$BASE_DIR/.fragua/lock" "$BASE_DIR/.agents/skills/yun-review-work/SKILL.md"; do
             if [ ! -e "$found" ]; then
               path=${found#"$BASE_DIR"/}
-              reason="the base branch \`${BASE_REF}\` has no \`${path}\`; merge the fragua install into it first, then re-add \`agent:review\`"
-              jq -n --arg reason "$reason" '{reason: $reason}' > "$RUNNER_TEMP/outcome.json"
-              echo "::error::the base branch $BASE_REF has no $path"
-              exit 1
+              block "the base branch \`${BASE_REF}\` has no \`${path}\`; merge the fragua install into it first, then re-add \`agent:review\`" \
+                "the base branch $BASE_REF has no $path"
+            fi
+          done
+          for entry in check-poll.ts review-inputs.ts review.ts publish.ts; do
+            found="$BASE_DIR/.crisol/agent-workflows/review/$entry"
+            if [ ! -e "$found" ]; then
+              path=${found#"$BASE_DIR"/}
+              block "the base branch \`${BASE_REF}\` carries an older fragua install without \`${path}\`; merge the fragua upgrade into it first, then re-add \`agent:review\`" \
+                "the base branch $BASE_REF carries an older fragua install without $path"
             fi
           done
 

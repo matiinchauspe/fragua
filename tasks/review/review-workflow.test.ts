@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { blockedComment, NO_REASON } from "./outcome";
 
@@ -14,6 +15,39 @@ function step(name: string): string {
 }
 
 const stepNames = () => [...text.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+
+function script(name: string): string {
+  const lines = step(name).split("\n");
+  const at = lines.findIndex((l) => l.trim() === "run: |");
+  if (at < 0) throw new Error(`step "${name}" has no run block`);
+  const body = lines.slice(at + 1);
+  const indent = body[0].length - body[0].trimStart().length;
+  return body.map((l) => l.slice(indent)).join("\n");
+}
+
+const REVIEW_DIR = ".crisol/agent-workflows/review";
+const invokedEntries = () => [...text.matchAll(/bun "\$BASE_DIR\/\.crisol\/agent-workflows\/review\/([^"]+)"/g)].map((m) => m[1]);
+const INSTALL = [".fragua/lock", ".agents/skills/yun-review-work/SKILL.md"];
+
+function installedBaseCheck(files: string[]): { exitCode: number; reason: string | undefined } {
+  const root = mkdtempSync(path.join(tmpdir(), "installed-base-"));
+  const base = path.join(root, "base");
+  const temp = path.join(root, "temp");
+  mkdirSync(temp, { recursive: true });
+  for (const file of files) {
+    mkdirSync(path.dirname(path.join(base, file)), { recursive: true });
+    writeFileSync(path.join(base, file), "");
+  }
+  const proc = Bun.spawnSync(["bash", "-c", script("Require an installed base")], {
+    env: { PATH: process.env.PATH, BASE_DIR: base, BASE_REF: "main", RUNNER_TEMP: temp },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const outcome = path.join(temp, "outcome.json");
+  const reason = existsSync(outcome) ? JSON.parse(readFileSync(outcome, "utf8")).reason : undefined;
+  rmSync(root, { recursive: true, force: true });
+  return { exitCode: proc.exitCode, reason };
+}
 
 describe("the review workflow", () => {
   test("the base is checked out into a path of its own, apart from the PR checkout", () => {
@@ -79,6 +113,33 @@ describe("the review workflow", () => {
     const check = step("Require an installed base");
     for (const found of [".crisol/agent-workflows/review", ".fragua/lock", ".agents/skills/yun-review-work/SKILL.md"]) expect(check).toContain(found);
     expect(check).toContain('> "$RUNNER_TEMP/outcome.json"');
+  });
+
+  test("the installed-base check passes a base that carries the install and every entry the workflow runs", () => {
+    const entries = invokedEntries().map((entry) => `${REVIEW_DIR}/${entry}`);
+    expect(installedBaseCheck([...INSTALL, ...entries])).toEqual({ exitCode: 0, reason: undefined });
+  });
+
+  test("a base with no install at all is told to merge the fragua install first", () => {
+    expect(installedBaseCheck([])).toEqual({
+      exitCode: 1,
+      reason: "the base branch `main` has no `.crisol/agent-workflows/review`; merge the fragua install into it first, then re-add `agent:review`",
+    });
+  });
+
+  test("the workflow runs the four task entries from the base", () => {
+    expect(invokedEntries()).toEqual(["check-poll.ts", "review-inputs.ts", "review.ts", "publish.ts"]);
+  });
+
+  test("a base missing any entry the workflow runs is told it carries an older fragua install, naming that entry", () => {
+    const entries = invokedEntries();
+    for (const missing of entries) {
+      const present = entries.filter((entry) => entry !== missing).map((entry) => `${REVIEW_DIR}/${entry}`);
+      expect(installedBaseCheck([...INSTALL, ...present])).toEqual({
+        exitCode: 1,
+        reason: `the base branch \`main\` carries an older fragua install without \`${REVIEW_DIR}/${missing}\`; merge the fragua upgrade into it first, then re-add \`agent:review\``,
+      });
+    }
   });
 
   test("one step publishes the Outcome, after the publish token and the agent, and always runs once the token exists", () => {
