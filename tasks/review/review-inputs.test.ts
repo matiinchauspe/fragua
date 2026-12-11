@@ -13,6 +13,10 @@ for ((i = 0; i < \${#args[@]}; i++)); do
   [ "\${args[i]}" = "--jq" ] && jq_expr="\${args[i+1]}"
 done
 fx="$FIXTURES"
+n=$(( $(wc -l < "$fx/calls.log" 2>/dev/null || echo 0) + 1 ))
+echo "$1 $2" >> "$fx/calls.log"
+failure=$(sed -n "\${n}p" "$fx/failures" 2>/dev/null || true)
+if [ -n "$failure" ]; then echo "$failure" >&2; exit 1; fi
 case "$1 $2" in
   "pr view") jq -r "$jq_expr" "$fx/pr.json" ;;
   "api graphql")
@@ -45,7 +49,7 @@ let tmp: string;
 const write = (name: string, value: unknown) => writeFileSync(path.join(fixtures, name), JSON.stringify(value));
 const permissions = (perms: Record<string, string>) => write("perms.json", perms);
 
-function prefetch(prBody: string, prAuthor = "writer") {
+function runPrefetch(prBody: string, prAuthor = "writer") {
   write("pr.json", { body: prBody, author: { login: prAuthor } });
   const bin = path.join(root, "bin");
   Bun.spawnSync(["mkdir", "-p", bin]);
@@ -65,9 +69,19 @@ function prefetch(prBody: string, prAuthor = "writer") {
       PR_NUMBER: "7",
       BASE_REF: "main",
       HEAD_SHA: "abc",
+      RETRY_SECONDS: "0",
     },
   });
-  if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
+  let reason: string | undefined;
+  try {
+    reason = (JSON.parse(readFileSync(path.join(tmp, "outcome.json"), "utf8")) as { reason?: string }).reason;
+  } catch {}
+  return { code: proc.exitCode, stderr: proc.stderr.toString(), reason };
+}
+
+function prefetch(prBody: string, prAuthor = "writer") {
+  const proc = runPrefetch(prBody, prAuthor);
+  if (proc.code !== 0) throw new Error(proc.stderr);
   const read = (f: string) => readFileSync(path.join(tmp, "review-inputs", f), "utf8");
   const lines = (log: string) => {
     const file = path.join(fixtures, log);
@@ -335,5 +349,56 @@ describe("review inputs", () => {
 
     expect(graphqlPages).toEqual(["first"]);
     expect(threads).toBe("### Review by writer (CHANGES_REQUESTED)\n\nfix it\n\n### Thread on a.ts:outdated\n\n**writer**: here\n\n");
+  });
+});
+
+describe("review inputs under a failing gh", () => {
+  const failing = (...stderr: string[]) => writeFileSync(path.join(fixtures, "failures"), `${stderr.join("\n")}\n`);
+  const calls = () => readFileSync(path.join(fixtures, "calls.log"), "utf8").trim().split("\n");
+  const page = (hasNextPage: boolean, endCursor: string | null = null) => ({ hasNextPage, endCursor });
+  const pullRequest = (pr: unknown) => ({ data: { repository: { pullRequest: pr } } });
+  const review = (body: string) => ({ author: { login: "writer" }, state: "COMMENTED", body });
+
+  // Calls run in order: pr view, issue comments, the first GraphQL page, then the second page.
+  const SECOND_PAGE = 4;
+  const failingCall = (call: number, ...stderr: string[]) => failing(...Array<string>(call - 1).fill(""), ...stderr);
+
+  beforeEach(() => {
+    write("graphql.json", pullRequest({ reviews: { nodes: [review("one")], pageInfo: page(true, "reviews-2") }, reviewThreads: { nodes: [] } }));
+    write("graphql-reviews-2.json", pullRequest({ reviews: { nodes: [review("two")], pageInfo: page(false) } }));
+  });
+
+  test("one transient failure on a GraphQL page, then success, writes the inputs as before", () => {
+    failingCall(SECOND_PAGE, "gh: Bad Gateway (HTTP 502)");
+
+    const { threads, graphqlPages } = prefetch("body");
+
+    expect(threads).toBe("### Review by writer (COMMENTED)\n\none\n\n### Review by writer (COMMENTED)\n\ntwo\n\n");
+    expect(graphqlPages).toEqual(["first", "reviews-2"]);
+  });
+
+  test("three transient failures in a row write a reason naming the failed call", () => {
+    failingCall(
+      SECOND_PAGE,
+      "error connecting to api.github.com",
+      "gh: Service Unavailable (HTTP 503)",
+      "gh: API rate limit exceeded for installation ID 1. (HTTP 403)",
+    );
+
+    const r = runPrefetch("body");
+
+    expect(r.code).toBe(1);
+    expect(calls()).toHaveLength(SECOND_PAGE + 2);
+    expect(r.reason).toBe("`gh api graphql` failed 3 times in a row reading a page of reviews");
+  });
+
+  test("a non-transient failure writes a reason on the first attempt", () => {
+    failing("gh: Not Found (HTTP 404)");
+
+    const r = runPrefetch("body");
+
+    expect(r.code).toBe(1);
+    expect(calls()).toHaveLength(1);
+    expect(r.reason).toBe("`gh pr view 7` failed");
   });
 });

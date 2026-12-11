@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { GhFailed, ghRetrying } from "./gh.ts";
+import { writeOutcome } from "./outcome.ts";
 import { decideWriters, loginsOf, writtenInputs, type RawInputs, type RawIssue } from "./writers.ts";
 
 interface InputsEnv {
@@ -8,7 +10,9 @@ interface InputsEnv {
   prNumber: string;
   baseRef: string;
   headSha: string;
+  outDir: string;
   inputsDir: string;
+  retrySeconds: number;
 }
 
 function required(name: string): string {
@@ -23,19 +27,15 @@ function readEnv(): InputsEnv {
     prNumber: required("PR_NUMBER"),
     baseRef: required("BASE_REF"),
     headSha: required("HEAD_SHA"),
+    outDir: required("RUNNER_TEMP"),
     inputsDir: path.join(required("RUNNER_TEMP"), "review-inputs"),
+    retrySeconds: Number(process.env.RETRY_SECONDS ?? "20"),
   };
 }
 
 function run(command: string[], quiet = false): string | null {
   const proc = Bun.spawnSync(command, { stdout: "pipe", stderr: quiet ? "ignore" : "inherit" });
   return proc.exitCode === 0 ? proc.stdout.toString() : null;
-}
-
-function gh(args: string[]): string {
-  const out = run(["gh", ...args]);
-  if (out === null) throw new Error(`\`gh ${args[0]} ${args[1]}\` failed`);
-  return out;
 }
 
 // gh --paginate --jq '.[]' emits concatenated values, not one array.
@@ -111,34 +111,40 @@ function readAll<T>(first: Page<T>, fetchAfter: (cursor: string) => Page<T>): T[
   return nodes;
 }
 
-function graphql<T>(query: string, variables: string[], jq: string): T {
-  return JSON.parse(gh(["api", "graphql", ...variables, "-f", `query=${query}`, "--jq", jq])) as T;
-}
-
-function fetchConversation(repo: string, prNumber: string): Pick<RawInputs, "reviews" | "threads"> {
+function fetchConversation(env: InputsEnv): Pick<RawInputs, "reviews" | "threads"> {
+  const { repo, prNumber } = env;
   const split = repo.indexOf("/");
   const pr = ["-F", `owner=${repo.slice(0, split)}`, "-F", `name=${repo.slice(split + 1)}`, "-F", `number=${prNumber}`];
-  const prPage = <T>(query: string, after?: string) =>
-    graphql<T>(query, after === undefined ? pr : [...pr, "-f", `after=${after}`], ".data.repository.pullRequest");
+  const graphql = <T>(query: string, variables: string[], jq: string, reading: string): T =>
+    JSON.parse(
+      ghRetrying(["api", "graphql", ...variables, "-f", `query=${query}`, "--jq", jq], { call: "gh api graphql", backoffSeconds: env.retrySeconds, reading }),
+    ) as T;
+  const prPage = <T>(query: string, reading: string, after?: string) =>
+    graphql<T>(query, after === undefined ? pr : [...pr, "-f", `after=${after}`], ".data.repository.pullRequest", reading);
 
-  const first = prPage<{ reviews: Page<RawInputs["reviews"][number]>; reviewThreads: Page<ThreadNode> }>(FIRST_PAGES);
-  const reviews = readAll(first.reviews, (after) => prPage<{ reviews: Page<RawInputs["reviews"][number]> }>(REVIEW_PAGE, after).reviews);
-  const threads = readAll(first.reviewThreads, (after) => prPage<{ reviewThreads: Page<ThreadNode> }>(THREAD_PAGE, after).reviewThreads);
+  const first = prPage<{ reviews: Page<RawInputs["reviews"][number]>; reviewThreads: Page<ThreadNode> }>(FIRST_PAGES, "the first page of reviews and review threads");
+  const reviews = readAll(first.reviews, (after) => prPage<{ reviews: Page<RawInputs["reviews"][number]> }>(REVIEW_PAGE, "a page of reviews", after).reviews);
+  const threads = readAll(first.reviewThreads, (after) => prPage<{ reviewThreads: Page<ThreadNode> }>(THREAD_PAGE, "a page of review threads", after).reviewThreads);
 
   return {
     reviews,
     threads: threads.map(({ id, comments, ...thread }) => ({
       ...thread,
-      comments: readAll(comments, (after) => graphql<{ comments: Page<RawComment> }>(COMMENT_PAGE, ["-f", `id=${id}`, "-f", `after=${after}`], ".data.node").comments),
+      comments: readAll(
+        comments,
+        (after) => graphql<{ comments: Page<RawComment> }>(COMMENT_PAGE, ["-f", `id=${id}`, "-f", `after=${after}`], ".data.node", "a page of a thread's comments").comments,
+      ),
     })),
   };
 }
 
 function fetchRaw(env: InputsEnv): RawInputs {
   const { repo, prNumber } = env;
-  const pr = JSON.parse(gh(["pr", "view", prNumber, "--json", "body,author", "--jq", "."])) as RawInputs["pr"];
-  const comments = jsonValues(gh(["api", "--paginate", `repos/${repo}/issues/${prNumber}/comments`, "--jq", ".[]"])) as RawInputs["comments"];
-  const conversation = fetchConversation(repo, prNumber);
+  const gh = (args: string[], call: string) => ghRetrying(args, { call, backoffSeconds: env.retrySeconds });
+  const pr = JSON.parse(gh(["pr", "view", prNumber, "--json", "body,author", "--jq", "."], `gh pr view ${prNumber}`)) as RawInputs["pr"];
+  const commentsUrl = `repos/${repo}/issues/${prNumber}/comments`;
+  const comments = jsonValues(gh(["api", "--paginate", commentsUrl, "--jq", ".[]"], `gh api ${commentsUrl}`)) as RawInputs["comments"];
+  const conversation = fetchConversation(env);
 
   // The link is read even from an omitted body; the issue it names passes the same author check.
   const number = /\b(?:closes|fixes|resolves) #(\d+)/i.exec(pr.body ?? "")?.[1];
@@ -177,7 +183,15 @@ export function prefetchInputs(env: InputsEnv): void {
 
 if (import.meta.main) {
   try {
-    prefetchInputs(readEnv());
+    const env = readEnv();
+    try {
+      prefetchInputs(env);
+    } catch (error) {
+      if (!(error instanceof GhFailed)) throw error;
+      writeOutcome(env.outDir, { reason: error.message });
+      console.log(`::error::${error.message}`);
+      process.exit(1);
+    }
   } catch (error) {
     console.error(`review-inputs: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
