@@ -66,6 +66,7 @@ function required(env: ReviewOptions["env"], name: string): string {
 async function crisolRun(options: ReviewOptions, args: string[], timeoutMinutes: number): Promise<RunResult> {
   const hostMode = options.env.CI === "true" ? ["--no-container"] : [];
   const argv = ["crisol", "run", ...args, "--json", "--adapter", AGENT, "--model", MODEL, "--timeout", String(timeoutMinutes), ...hostMode];
+  // cwd is the PR checkout: safe only while CrisolVersion pins a crisol that skips bunfig.toml/.env.
   const proc = Bun.spawn(argv, { cwd: options.cwd, env: options.env, stdout: "pipe", stderr: "inherit" });
   const stdout = await new Response(proc.stdout).text();
   await proc.exited;
