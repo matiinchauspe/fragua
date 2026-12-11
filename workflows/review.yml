@@ -109,6 +109,7 @@ jobs:
         run: echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Set up Bun
+        id: bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -177,15 +178,17 @@ jobs:
           permission-pull-requests: write
 
       - name: Publish the Outcome
-        # Runs from the base, not in `pr`, which is missing when the Review stops early.
-        if: always() && steps.publish-token.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') != ''
+        # Not in `pr`: Bun would load the PR's bunfig.toml and .env while holding the publish token.
+        if: always() && steps.publish-token.outcome == 'success' && steps.bun.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') != ''
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
           PR_DIR: ${{ github.workspace }}/pr
         run: bun "$BASE_DIR/.crisol/agent-workflows/review/publish.ts"
 
       - name: Block when the base cannot publish
-        if: always() && steps.publish-token.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') == ''
+        # A queued Review whose PR branch was deleted fails at the checkout, before Bun; this bash
+        # step is then the only one left to clear in-progress.
+        if: always() && steps.publish-token.outcome == 'success' && (steps.bun.outcome != 'success' || hashFiles('base/.crisol/agent-workflows/review/publish.ts') == '')
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
         run: |

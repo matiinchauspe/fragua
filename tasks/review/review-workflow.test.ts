@@ -25,6 +25,35 @@ function script(name: string): string {
   return body.map((l) => l.slice(indent)).join("\n");
 }
 
+type RunState = { jobFailed: boolean; outcomes: Record<string, string>; files: string[] };
+
+// Mirrors Actions for the expressions this workflow uses: an if: with no status function is
+// implicitly success() && (...). An unknown step id throws, where Actions would read it as ''
+// and let a typo pass.
+function runs(name: string, state: RunState): boolean {
+  const match = step(name).match(/^\s*if: (.+)$/m);
+  if (!match) return !state.jobFailed;
+  let expr = match[1].trim();
+  if (!/\b(always|success|failure|cancelled)\(\)/.test(expr)) expr = `success() && (${expr})`;
+  const js = expr
+    .replace(/\balways\(\)/g, "true")
+    .replace(/\bsuccess\(\)/g, String(!state.jobFailed))
+    .replace(/\bfailure\(\)/g, String(state.jobFailed))
+    .replace(/\bcancelled\(\)/g, "false")
+    .replace(/steps\.([\w-]+)\.outcome/g, (_, id: string) => {
+      if (!(id in state.outcomes)) throw new Error(`step "${name}" reads steps.${id}, which the test state does not set`);
+      return JSON.stringify(state.outcomes[id]);
+    })
+    .replace(/hashFiles\('([^']+)'\)/g, (_, file: string) => JSON.stringify(state.files.includes(file) ? "hash" : ""))
+    .replace(/(?<![!=])==(?!=)/g, "===")
+    .replace(/!=(?!=)/g, "!==");
+  return new Function(`return (${js});`)() as boolean;
+}
+
+const PUBLISH_TS = "base/.crisol/agent-workflows/review/publish.ts";
+const PUBLISH_STEPS = ["Publish the Outcome", "Block when the base cannot publish"];
+const publishing = (state: RunState) => PUBLISH_STEPS.filter((name) => runs(name, state));
+
 const REVIEW_DIR = ".crisol/agent-workflows/review";
 const invokedEntries = () => [...text.matchAll(/bun "\$BASE_DIR\/\.crisol\/agent-workflows\/review\/([^"]+)"/g)].map((m) => m[1]);
 const INSTALL = [".fragua/lock", ".agents/skills/yun-review-work/SKILL.md"];
@@ -76,7 +105,7 @@ describe("the review workflow", () => {
     expect(step("Review the pull request")).toContain("working-directory: pr");
   });
 
-  test("publish names the PR checkout instead of running in it, because that checkout is missing when the Review stops early", () => {
+  test("publish names the PR checkout instead of running in it, so Bun never loads the PR's config with the publish token", () => {
     const publish = step("Publish the Outcome");
     expect(publish).not.toContain("working-directory");
     expect(publish).toContain("PR_DIR: ${{ github.workspace }}/pr");
@@ -142,20 +171,18 @@ describe("the review workflow", () => {
     }
   });
 
-  test("one step publishes the Outcome, after the publish token and the agent, and always runs once the token exists", () => {
+  test("one step publishes the Outcome, after the publish token and the agent", () => {
     const names = stepNames();
     const publish = step("Publish the Outcome");
     expect(names.indexOf("Publish the Outcome")).toBe(names.indexOf("Mint the publish token") + 1);
     expect(names.indexOf("Mint the publish token")).toBeGreaterThan(names.indexOf("Review the pull request"));
-    expect(publish).toContain("if: always() && steps.publish-token.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') != ''");
     expect(publish).toContain("GH_TOKEN: ${{ steps.publish-token.outputs.token }}");
   });
 
-  test("a base without publish.ts still gets blocked, commented and cleared of in-progress, in the words blockedComment() uses", () => {
+  test("the fallback blocks, comments and clears in-progress, in the words blockedComment() uses", () => {
     const names = stepNames();
     const fallback = step("Block when the base cannot publish");
     expect(names.indexOf("Block when the base cannot publish")).toBe(names.indexOf("Publish the Outcome") + 1);
-    expect(fallback).toContain("if: always() && steps.publish-token.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') == ''");
     expect(fallback).toContain("GH_TOKEN: ${{ steps.publish-token.outputs.token }}");
     expect(fallback).toContain("labels[]=agent:blocked");
     expect(fallback).toContain("labels/agent%3Ain-progress");
@@ -163,6 +190,28 @@ describe("the review workflow", () => {
     const comment = blockedComment("REASON", "URL").replace("REASON", "%s").replace("URL", "%s").replaceAll("\n", "\\n");
     expect(fallback).toContain(`printf '${comment}'`);
     expect(fallback).toContain(`reason="${NO_REASON}"`);
+  });
+
+  test("a Review that stopped before Bun was set up blocks through the fallback instead of publishing", () => {
+    for (const bun of ["skipped", "failure"]) {
+      expect(publishing({ jobFailed: true, outcomes: { "publish-token": "success", bun }, files: [PUBLISH_TS] })).toEqual(["Block when the base cannot publish"]);
+    }
+  });
+
+  test("with Bun set up and publish.ts in the base, only the publish step runs", () => {
+    for (const jobFailed of [false, true]) {
+      expect(publishing({ jobFailed, outcomes: { "publish-token": "success", bun: "success" }, files: [PUBLISH_TS] })).toEqual(["Publish the Outcome"]);
+    }
+  });
+
+  test("with publish.ts missing from the base, only the fallback runs", () => {
+    for (const bun of ["success", "skipped"]) {
+      expect(publishing({ jobFailed: true, outcomes: { "publish-token": "success", bun }, files: [] })).toEqual(["Block when the base cannot publish"]);
+    }
+  });
+
+  test("without the publish token, neither publishing step runs", () => {
+    expect(publishing({ jobFailed: true, outcomes: { "publish-token": "failure", bun: "skipped" }, files: [PUBLISH_TS] })).toEqual([]);
   });
 
   test("the agent step never holds the publish token", () => {
