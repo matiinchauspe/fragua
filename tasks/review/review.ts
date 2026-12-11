@@ -40,6 +40,9 @@ export interface ReviewOptions {
   cwd: string;
   // The stamp is read from the base checkout, not the PR head.
   lockPath?: string;
+  // Embedded in the Task, not written into the checkout: the head may lack it, and a file there
+  // would be pushed with the run's commits.
+  skillPath: string;
   templatePath?: string;
   install?: string[];
 }
@@ -154,7 +157,8 @@ async function runReview(options: ReviewOptions): Promise<void> {
     `- Head: \`${headSha}\``,
     `- Fixed point: \`${fixedPoint}\`, where this branch left \`origin/${baseRef}\``,
   ].join("\n");
-  const task = fillTemplate(readFileSync(options.templatePath ?? TEMPLATE_PATH, "utf8"), taskText);
+  const skill = readFileSync(options.skillPath, "utf8").trimEnd();
+  const task = `${fillTemplate(readFileSync(options.templatePath ?? TEMPLATE_PATH, "utf8"), taskText).trimEnd()}\n\n## The yun-review-work skill\n\n${skill}\n`;
   const taskFile = path.join(outDir, "task.md");
   writeFileSync(taskFile, task);
 
@@ -216,10 +220,10 @@ export async function review(options: ReviewOptions): Promise<number> {
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({ options: { inputs: { type: "string" }, out: { type: "string" }, lock: { type: "string" } } });
-  if (values.inputs === undefined || values.out === undefined) {
-    console.error("Usage: bun review.ts --inputs <dir> --out <dir> [--lock <path>]");
+  const { values } = parseArgs({ options: { inputs: { type: "string" }, out: { type: "string" }, lock: { type: "string" }, skill: { type: "string" } } });
+  if (values.inputs === undefined || values.out === undefined || values.skill === undefined) {
+    console.error("Usage: bun review.ts --inputs <dir> --out <dir> --skill <path> [--lock <path>]");
     process.exit(2);
   }
-  process.exit(await review({ inputsDir: values.inputs, outDir: values.out, env: process.env, cwd: process.cwd(), lockPath: values.lock }));
+  process.exit(await review({ inputsDir: values.inputs, outDir: values.out, env: process.env, cwd: process.cwd(), lockPath: values.lock, skillPath: values.skill }));
 }

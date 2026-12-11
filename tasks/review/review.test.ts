@@ -44,6 +44,7 @@ let inputs: string;
 let out: string;
 let log: string;
 let extraction: string;
+let skill: string;
 let env: Record<string, string | undefined>;
 
 function sh(cwd: string, ...args: string[]): string {
@@ -83,6 +84,9 @@ beforeEach(() => {
   out = path.join(root, "out");
   log = path.join(root, "crisol.log");
   extraction = path.join(root, "extraction.txt");
+  skill = path.join(root, "base-skill", "SKILL.md");
+  mkdirSync(path.dirname(skill));
+  writeFileSync(skill, "---\nname: yun-review-work\n---\n\nBASE SKILL BODY\n");
   env = {
     PATH: `${bin}:${process.env.PATH}`,
     HOME: process.env.HOME,
@@ -100,7 +104,7 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 const plant = (value: unknown) => writeFileSync(extraction, `Review done.\n<output>${JSON.stringify(value)}</output>`);
 const calls = (): string[][] => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
 const output = (name: string) => readFileSync(path.join(out, name), "utf8");
-const run = (over: Partial<Parameters<typeof review>[0]> = {}) => review({ inputsDir: inputs, outDir: out, env, cwd: repo, install: [], ...over });
+const run = (over: Partial<Parameters<typeof review>[0]> = {}) => review({ inputsDir: inputs, outDir: out, env, cwd: repo, skillPath: skill, install: [], ...over });
 
 describe("review", () => {
   test("a verified Run yields a COMMENT review on the fixed tip, inline findings on the diff and the rest in the body", async () => {
@@ -172,6 +176,34 @@ describe("review", () => {
     expect(task).toContain("#7, branch `feature`");
     expect(task).toContain(`\`origin/main\``);
     expect(task).not.toContain("{{task}}");
+  });
+
+  test("the base's skill reaches the agent in the Task although the PR head has none, and no file lands in the checkout", async () => {
+    plant({ verdict: "APPROVED", summary: "s", findings: [] });
+
+    expect(await run()).toBe(0);
+
+    const task = output("task.md");
+    expect(task).toContain("## The yun-review-work skill");
+    expect(task).toContain("BASE SKILL BODY");
+    expect(existsSync(path.join(repo, ".agents"))).toBe(false);
+    expect(sh(repo, "status", "--porcelain")).toBe("");
+  });
+
+  test("the commits above the head are only the agent's fixes, with no copy of the skill", async () => {
+    plant({ verdict: "APPROVED", summary: "s", findings: [] });
+
+    expect(await run()).toBe(0);
+
+    const tip = sh(repo, "rev-parse", "crisol/r1");
+    expect(sh(repo, "log", "--format=%s", `${env.HEAD_SHA}..${tip}`)).toBe("fix: 1");
+    expect(sh(repo, "diff", "--name-only", `${env.HEAD_SHA}..${tip}`)).toBe("src.txt");
+  });
+
+  test("a skill that cannot be read fails with a reason before crisol run starts", async () => {
+    expect(await run({ skillPath: path.join(root, "nowhere", "SKILL.md") })).toBe(1);
+    expect(output("failure_reason.txt")).toContain("SKILL.md");
+    expect(calls()).toEqual([]);
   });
 
   test("off CI the Run keeps its container", async () => {

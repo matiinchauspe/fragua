@@ -60,13 +60,27 @@ jobs:
           gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f 'labels[]=agent:in-progress' --silent
 
       - name: Checkout the base
-        # GitHub takes this workflow from the base, so the code it runs comes from there too: a PR
-        # branched before `fragua install`, or before an upgrade, has no task code or the old one.
+        # Task code and skill come from the base because a PR branched before `fragua install` or
+        # an upgrade has none or an old copy. This is not a trust boundary.
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.ref }}
           path: base
           persist-credentials: false
+
+      - name: Require an installed base
+        # Hits the install PR itself and any PR whose base was never installed; without this check
+        # the run fails later with no stated reason.
+        run: |
+          set -euo pipefail
+          for found in "$BASE_DIR/.crisol/agent-workflows/review" "$BASE_DIR/.fragua/lock" "$BASE_DIR/.agents/skills/yun-review-work/SKILL.md"; do
+            if [ ! -e "$found" ]; then
+              path=${found#"$BASE_DIR"/}
+              printf '%s\n' "the base branch \`${BASE_REF}\` has no \`${path}\`; merge the fragua install into it first, then re-add \`agent:review\`" > "$RUNNER_TEMP/failure_reason.txt"
+              echo "::error::the base branch $BASE_REF has no $path"
+              exit 1
+            fi
+          done
 
       - name: Checkout the pull request
         # The branch as it stands now, not the sha in the label event: a queued
@@ -260,7 +274,7 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         working-directory: pr
-        run: bun "$BASE_DIR/.crisol/agent-workflows/review/review.ts" --inputs "$RUNNER_TEMP/review-inputs" --out "$RUNNER_TEMP" --lock "$BASE_DIR/.fragua/lock"
+        run: bun "$BASE_DIR/.crisol/agent-workflows/review/review.ts" --inputs "$RUNNER_TEMP/review-inputs" --out "$RUNNER_TEMP" --lock "$BASE_DIR/.fragua/lock" --skill "$BASE_DIR/.agents/skills/yun-review-work/SKILL.md"
 
       - name: Keep the Crisol log
         # The only record of how many turns Crisol gave the agent, and why.

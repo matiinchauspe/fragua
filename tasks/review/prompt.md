@@ -4,9 +4,10 @@
 
 ## Method
 
-Review the change from the fixed point above to `HEAD` with
-`.agents/skills/yun-review-work/SKILL.md`, target kind `code`. The `<reference>` inputs give you
-the diff, the PR body, its linked ticket and the PR's comments.
+Review the change from the fixed point above to `HEAD` with the `yun-review-work` skill, target
+kind `code`. Follow the copy given in full at the end of this Task; a copy in the checkout may be
+older, or changed by this pull request. The `<reference>` inputs give you the diff, the PR body, its linked ticket and the PR's
+comments.
 
 This is an explicit review request, so launch now. Never offer to review and wait for a yes.
 Run the reviewers in the foreground and wait for both in the same turn: a turn that ends while
