@@ -6,15 +6,31 @@ import { blockedComment, NO_REASON } from "./outcome";
 
 const text = readFileSync(path.join(import.meta.dir, "..", "..", "workflows", "review.yml"), "utf8");
 
-function step(name: string): string {
-  const lines = text.split("\n");
+function step(name: string, source = text): string {
+  const lines = source.split("\n");
   const start = lines.findIndex((l) => l.trim() === `- name: ${name}`);
   if (start < 0) throw new Error(`no step named "${name}" in workflows/review.yml`);
   const end = lines.findIndex((l, i) => i > start && /^ {6}- name:/.test(l));
   return lines.slice(start, end < 0 ? undefined : end).join("\n");
 }
 
-const stepNames = () => [...text.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+const stepNames = (source = text) => [...source.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+
+const indentOf = (line: string) => line.length - line.trimStart().length;
+
+function runCommands(stepText: string): string {
+  const lines = stepText.split("\n");
+  const at = lines.findIndex((l) => /^\s*run:/.test(l));
+  if (at < 0) return "";
+  const inline = lines[at].replace(/^\s*run:\s*/, "");
+  if (!/^[|>][-+]?\s*$/.test(inline)) return inline;
+  const body: string[] = [];
+  for (const line of lines.slice(at + 1)) {
+    if (line.trim() !== "" && indentOf(line) <= indentOf(lines[at])) break;
+    if (!/^\s*#/.test(line)) body.push(line);
+  }
+  return body.join("\n");
+}
 
 function script(name: string): string {
   const lines = step(name).split("\n");
@@ -57,6 +73,47 @@ const publishing = (state: RunState) => PUBLISH_STEPS.filter((name) => runs(name
 const REVIEW_DIR = ".crisol/agent-workflows/review";
 const invokedEntries = (source = text) => [...source.matchAll(/bun "\$BASE_DIR\/\.crisol\/agent-workflows\/review\/([^"]+)"/g)].map((m) => m[1]);
 const INSTALL = [".fragua/lock", ".agents/skills/yun-review-work/SKILL.md"];
+
+const BUN_CALL = /(?<![\w./-])bunx?(?=\s|$)/g;
+const CANONICAL_ENTRY = /^bun "\$BASE_DIR\/\.crisol\/agent-workflows\/review\/[^"/]+"/;
+const CD_INTO_PR = /(?<![\w-])(?:cd|pushd)\s+["']?(?:\.\/)?(?:pr|\$\{?PR_DIR\}?|\$\{?GITHUB_WORKSPACE\}?\/pr|\$\{\{\s*github\.workspace\s*\}\}\/pr)(?=[/"'\s;&|)]|$)/;
+
+function entryCwdViolations(source: string): string[] {
+  const violations: string[] = [];
+  const lines = source.split("\n");
+  lines.forEach((line, at) => {
+    if (!/^\s*defaults:\s*$/.test(line)) return;
+    const block = lines.slice(at + 1);
+    const end = block.findIndex((l) => l.trim() !== "" && indentOf(l) <= indentOf(line));
+    if (block.slice(0, end < 0 ? undefined : end).some((l) => /^\s*working-directory:/.test(l))) {
+      violations.push(`the defaults at line ${at + 1} set a working directory for every step`);
+    }
+  });
+  const entrySteps = stepNames(source).filter((name) => invokedEntries(step(name, source)).length > 0);
+  if (entrySteps.length !== invokedEntries(source).length) violations.push("a step runs more than one task entry");
+  for (const name of stepNames(source)) {
+    const commands = runCommands(step(name, source));
+    const calls = [...commands.matchAll(BUN_CALL)];
+    if (calls.length === 0) continue;
+    if (step(name, source).includes("working-directory")) violations.push(`"${name}" starts in a working directory of its own`);
+    if (CD_INTO_PR.test(commands)) violations.push(`"${name}" runs bun after a cd into the PR checkout`);
+    for (const call of calls) {
+      if (!CANONICAL_ENTRY.test(commands.slice(call.index))) {
+        violations.push(`"${name}" calls bun outside the canonical entry form: ${commands.slice(call.index).split("\n")[0]}`);
+      }
+    }
+  }
+  return violations;
+}
+
+function edited(from: string, to: string): string {
+  if (!text.includes(from)) throw new Error(`workflows/review.yml no longer carries: ${from}`);
+  return text.replace(from, to);
+}
+
+const PREFETCH_RUN = '        run: bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"';
+const prefetchRunning = (...commands: string[]) =>
+  edited(PREFETCH_RUN, ["        run: |", ...commands.map((c) => `          ${c}`)].join("\n"));
 
 function installedBaseCheck(files: string[]): { exitCode: number; reason: string | undefined } {
   const root = mkdtempSync(path.join(tmpdir(), "installed-base-"));
@@ -102,9 +159,33 @@ describe("the review workflow", () => {
   });
 
   test("no step that runs a task entry starts in a working directory of its own", () => {
-    const entrySteps = stepNames().filter((name) => invokedEntries(step(name)).length > 0);
-    expect(entrySteps).toHaveLength(invokedEntries().length);
-    expect(entrySteps.filter((name) => step(name).includes("working-directory"))).toEqual([]);
+    expect(entryCwdViolations(text)).toEqual([]);
+  });
+
+  test("a job-level default working directory breaks that invariant", () => {
+    const fixture = edited("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    defaults:\n      run:\n        working-directory: pr\n");
+    expect(entryCwdViolations(fixture).join("\n")).toContain("defaults");
+  });
+
+  test("a cd into the PR checkout before a bun call breaks that invariant", () => {
+    const entry = 'bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"';
+    for (const cd of ["cd pr", "cd ./pr/app", 'cd "$PR_DIR"', "cd ${PR_DIR}", 'cd "$GITHUB_WORKSPACE/pr"', "pushd ${{ github.workspace }}/pr"]) {
+      expect(entryCwdViolations(prefetchRunning(cd, entry)).join("\n")).toContain("cd into the PR checkout");
+      expect(entryCwdViolations(prefetchRunning(`${cd} && ${entry}`)).join("\n")).toContain("cd into the PR checkout");
+    }
+  });
+
+  test("a bun or bunx call outside the canonical entry form breaks that invariant", () => {
+    const calls = [
+      "bunx tsc --noEmit",
+      "bun install",
+      'bun "$GITHUB_WORKSPACE/pr/scripts/prefetch.ts"',
+      'bun run "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"',
+      'echo start; bun "$BASE_DIR/base/other.ts"',
+    ];
+    for (const call of calls) expect(entryCwdViolations(prefetchRunning(call)).join("\n")).toContain("canonical");
+    const inScript = edited("npm install -g @anthropic-ai/claude-code", "bunx @anthropic-ai/claude-code --version");
+    expect(entryCwdViolations(inScript).join("\n")).toContain("canonical");
   });
 
   test("each entry that works in the PR checkout is handed its path", () => {
