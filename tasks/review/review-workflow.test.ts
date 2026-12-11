@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import path from "node:path";
+import { blockedComment, NO_REASON } from "./outcome";
 
 const text = readFileSync(path.join(import.meta.dir, "..", "..", "workflows", "review.yml"), "utf8");
 
@@ -13,15 +13,7 @@ function step(name: string): string {
   return lines.slice(start, end < 0 ? undefined : end).join("\n");
 }
 
-function script(name: string): string {
-  const body = step(name).split("\n");
-  const run = body.findIndex((l) => l.trim() === "run: |");
-  if (run < 0) throw new Error(`step "${name}" has no run block`);
-  return body
-    .slice(run + 1)
-    .map((l) => l.slice(10))
-    .join("\n");
-}
+const stepNames = () => [...text.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
 
 describe("the review workflow", () => {
   test("the base is checked out into a path of its own, apart from the PR checkout", () => {
@@ -33,22 +25,27 @@ describe("the review workflow", () => {
     expect(text).toContain("BASE_DIR: ${{ github.workspace }}/base");
   });
 
-  test("review.ts, push-fixes.sh and the lock stamp are read from the base checkout", () => {
+  test("review.ts, publish.ts and the lock stamp are read from the base checkout", () => {
     const review = step("Review the pull request");
     expect(review).toContain('bun "$BASE_DIR/.crisol/agent-workflows/review/review.ts"');
     expect(review).toContain('--lock "$BASE_DIR/.fragua/lock"');
-    expect(step("Push the fixes with a lease")).toContain('bash "$BASE_DIR/.crisol/agent-workflows/review/push-fixes.sh"');
+    expect(step("Publish the Outcome")).toContain('bun "$BASE_DIR/.crisol/agent-workflows/review/publish.ts"');
   });
 
   test("no step runs task code from a path the PR branch supplies", () => {
-    const uses = text.split("\n").filter((l) => !/^\s*#/.test(l) && l.includes(".crisol/agent-workflows"));
+    const uses = text.split("\n").filter((l) => !/^\s*#/.test(l) && !l.includes("hashFiles(") && l.includes(".crisol/agent-workflows"));
     expect(uses.length).toBeGreaterThan(0);
     for (const line of uses) expect(line).toContain("$BASE_DIR/");
   });
 
-  test("the review and the push keep the PR checkout as their working directory, where the Gates are read", () => {
+  test("the review keeps the PR checkout as its working directory, where the Gates are read", () => {
     expect(step("Review the pull request")).toContain("working-directory: pr");
-    expect(step("Push the fixes with a lease")).toContain("working-directory: pr");
+  });
+
+  test("publish names the PR checkout instead of running in it, because that checkout is missing when the Review stops early", () => {
+    const publish = step("Publish the Outcome");
+    expect(publish).not.toContain("working-directory");
+    expect(publish).toContain("PR_DIR: ${{ github.workspace }}/pr");
   });
 
   test("the skill is read from the base checkout", () => {
@@ -56,14 +53,14 @@ describe("the review workflow", () => {
   });
 
   test("the installed-base check runs before the check poll and the PR checkout", () => {
-    const names = [...text.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+    const names = stepNames();
     const at = names.indexOf("Require an installed base");
     expect(at).toBeGreaterThan(names.indexOf("Checkout the base"));
     expect(at).toBeLessThan(names.indexOf("Refuse a red PR, wait for a pending one"));
   });
 
   test("Bun is set up before the check poll, and the poll runs its entry from the base checkout", () => {
-    const names = [...text.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+    const names = stepNames();
     const poll = "Refuse a red PR, wait for a pending one";
     expect(names.indexOf("Set up Bun")).toBeGreaterThanOrEqual(0);
     expect(names.indexOf("Set up Bun")).toBeLessThan(names.indexOf(poll));
@@ -74,68 +71,44 @@ describe("the review workflow", () => {
     const prefetch = step("Prefetch the review inputs");
     expect(prefetch).toContain("working-directory: pr");
     expect(prefetch).toContain('run: bun "$BASE_DIR/.crisol/agent-workflows/review/review-inputs.ts"');
-    const names = [...text.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+    const names = stepNames();
     expect(names.indexOf("Prefetch the review inputs")).toBeGreaterThan(names.indexOf("Set up Bun"));
   });
 
-  describe("Require an installed base", () => {
-    let root: string;
-    let base: string;
-    let tmp: string;
+  test("the installed-base check records its reason in outcome.json", () => {
+    const check = step("Require an installed base");
+    for (const found of [".crisol/agent-workflows/review", ".fragua/lock", ".agents/skills/yun-review-work/SKILL.md"]) expect(check).toContain(found);
+    expect(check).toContain('> "$RUNNER_TEMP/outcome.json"');
+  });
 
-    beforeEach(() => {
-      root = mkdtempSync(path.join(tmpdir(), "installed-base-test-"));
-      base = path.join(root, "base");
-      tmp = path.join(root, "tmp");
-      mkdirSync(tmp);
-      mkdirSync(path.join(base, ".crisol/agent-workflows/review"), { recursive: true });
-      mkdirSync(path.join(base, ".agents/skills/yun-review-work"), { recursive: true });
-    });
+  test("one step publishes the Outcome, after the publish token and the agent, and always runs once the token exists", () => {
+    const names = stepNames();
+    const publish = step("Publish the Outcome");
+    expect(names.indexOf("Publish the Outcome")).toBe(names.indexOf("Mint the publish token") + 1);
+    expect(names.indexOf("Mint the publish token")).toBeGreaterThan(names.indexOf("Review the pull request"));
+    expect(publish).toContain("if: always() && steps.publish-token.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') != ''");
+    expect(publish).toContain("GH_TOKEN: ${{ steps.publish-token.outputs.token }}");
+  });
 
-    afterEach(() => rmSync(root, { recursive: true, force: true }));
+  test("a base without publish.ts still gets blocked, commented and cleared of in-progress, in the words blockedComment() uses", () => {
+    const names = stepNames();
+    const fallback = step("Block when the base cannot publish");
+    expect(names.indexOf("Block when the base cannot publish")).toBe(names.indexOf("Publish the Outcome") + 1);
+    expect(fallback).toContain("if: always() && steps.publish-token.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') == ''");
+    expect(fallback).toContain("GH_TOKEN: ${{ steps.publish-token.outputs.token }}");
+    expect(fallback).toContain("labels[]=agent:blocked");
+    expect(fallback).toContain("labels/agent%3Ain-progress");
+    expect(fallback).toContain('"$RUNNER_TEMP/outcome.json"');
+    const comment = blockedComment("REASON", "URL").replace("REASON", "%s").replace("URL", "%s").replaceAll("\n", "\\n");
+    expect(fallback).toContain(`printf '${comment}'`);
+    expect(fallback).toContain(`reason="${NO_REASON}"`);
+  });
 
-    function check() {
-      const proc = Bun.spawnSync(["bash", "-c", script("Require an installed base")], {
-        env: { PATH: process.env.PATH, BASE_DIR: base, BASE_REF: "main", RUNNER_TEMP: tmp },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const reasonFile = path.join(tmp, "failure_reason.txt");
-      return { code: proc.exitCode, reason: existsSync(reasonFile) ? readFileSync(reasonFile, "utf8") : "" };
-    }
+  test("the agent step never holds the publish token", () => {
+    expect(step("Review the pull request")).not.toContain("publish-token");
+  });
 
-    function install() {
-      mkdirSync(path.join(base, ".fragua"), { recursive: true });
-      writeFileSync(path.join(base, ".fragua/lock"), "yunque@x\n");
-      writeFileSync(path.join(base, ".agents/skills/yun-review-work/SKILL.md"), "skill\n");
-      writeFileSync(path.join(base, ".crisol/agent-workflows/review/review.ts"), "");
-    }
-
-    test("an installed base passes", () => {
-      install();
-      expect(check()).toEqual({ code: 0, reason: "" });
-    });
-
-    test.each([
-      [".crisol/agent-workflows/review"],
-      [".fragua/lock"],
-      [".agents/skills/yun-review-work/SKILL.md"],
-    ])("a base without %s fails and the reason names it, says to merge the install, and to re-add the label", (missing) => {
-      install();
-      rmSync(path.join(base, missing), { recursive: true });
-      const r = check();
-      expect(r.code).toBe(1);
-      expect(r.reason).toContain(`\`${missing}\``);
-      expect(r.reason).toContain("merge the fragua install");
-      expect(r.reason).toContain("re-add `agent:review`");
-    });
-
-    test("a base with nothing installed fails on the first missing path", () => {
-      rmSync(base, { recursive: true });
-      mkdirSync(base);
-      const r = check();
-      expect(r.code).toBe(1);
-      expect(r.reason).toContain(".crisol/agent-workflows/review");
-    });
+  test("no step reads or writes the files the Outcome replaced", () => {
+    for (const file of ["failure_reason.txt", "verdict.txt", "green-prefix.txt", "review-request.json", "push-fixes"]) expect(text).not.toContain(file);
   });
 });

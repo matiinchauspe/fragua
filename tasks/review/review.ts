@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { commentableLines, partitionByDiff } from "./diff-lines";
@@ -7,6 +7,7 @@ import { createGateRunner, readGates } from "./gate-runner";
 import { deriveVerdict, EXTRACTION_REQUEST, parseExtraction } from "./findings";
 import { describeWalk, walkGreenPrefix } from "./green-prefix";
 import type { Commit } from "./green-prefix";
+import { clearOutcome, writeOutcome } from "./outcome";
 import { buildReviewRequest, readYunqueSha, reviewBody } from "./review-request";
 import { fillTemplate } from "./template";
 
@@ -18,9 +19,6 @@ const EXTRACT_TIMEOUT_MINUTES = 5;
 const INSTALL = ["bun install --frozen-lockfile"];
 const GATE_TIMEOUT_MINUTES = 10;
 const WALK_BUDGET_MINUTES = 20;
-
-// Files the workflow reads. A stale one from an earlier call would read as this run's outcome.
-const OUTPUTS = ["review-request.json", "verdict.txt", "green-prefix.txt", "failure_reason.txt"];
 
 export const TEMPLATE_PATH = path.join(import.meta.dir, "prompt.md");
 
@@ -131,7 +129,7 @@ async function keepGreenPrefix(options: ReviewOptions, run: RunResult, headSha: 
   try {
     const walk = await walkGreenPrefix(commitsAbove(cwd, headSha, run.branch), runner.check);
     const last = walk.pushed.at(-1);
-    if (last !== undefined) writeFileSync(path.join(outDir, "green-prefix.txt"), `${last.sha}\n`);
+    if (last !== undefined) writeOutcome(outDir, { tip: last.sha });
     return new Error([reason, describeWalk(walk)].filter((part) => part !== "").join("\n\n"));
   } finally {
     runner.dispose();
@@ -174,7 +172,7 @@ async function runReview(options: ReviewOptions): Promise<void> {
 
   // Pushed before the extraction pass: the Gates passed on the tip, whatever the review text turns out to be.
   const tip = git(cwd, ["rev-parse", `${run.branch}^{commit}`]).trim();
-  writeFileSync(path.join(outDir, "green-prefix.txt"), `${tip}\n`);
+  writeOutcome(outDir, { tip });
   try {
     await extractAndWrite(options, run, tip);
   } catch (error) {
@@ -200,20 +198,20 @@ async function extractAndWrite(options: ReviewOptions, run: RunResult, tip: stri
   const yunqueSha = readYunqueSha(readFileSync(lockPath, "utf8"));
   const body = reviewBody({ verdict, summary: extraction.summary, mismatch, dropped, stamp: { agent: AGENT, model: MODEL, yunqueSha } });
 
-  writeFileSync(path.join(outDir, "review-request.json"), JSON.stringify(buildReviewRequest({ commitId: tip, body, inline })));
-  writeFileSync(path.join(outDir, "verdict.txt"), `${verdict}\n`);
+  writeOutcome(outDir, { verdict, request: buildReviewRequest({ commitId: tip, body, inline }) });
 }
 
-/** Nothing here calls GitHub; the workflow publishes the outputs. */
+/** Nothing here calls GitHub: the agent runs in this process, and publish.ts holds the token it must never see. */
 export async function review(options: ReviewOptions): Promise<number> {
   mkdirSync(options.outDir, { recursive: true });
-  for (const name of OUTPUTS) rmSync(path.join(options.outDir, name), { force: true });
+  // A stale Outcome from an earlier call would read as this Review's.
+  clearOutcome(options.outDir);
   try {
     await runReview(options);
     return 0;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    writeFileSync(path.join(options.outDir, "failure_reason.txt"), `${reason}\n`);
+    writeOutcome(options.outDir, { reason });
     console.error(`review: ${reason}`);
     return 1;
   }

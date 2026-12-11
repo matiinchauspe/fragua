@@ -140,7 +140,7 @@ func TestInstallVendorsSkillsTasksWorkflowAndLock(t *testing.T) {
 	}
 
 	taskDir := filepath.Join(repo, ".crisol/agent-workflows/review")
-	for _, f := range []string{"review.ts", "check-poll.ts", "review-inputs.ts", "writers.ts", "prompt.md", "push-fixes.sh"} {
+	for _, f := range []string{"review.ts", "check-poll.ts", "review-inputs.ts", "writers.ts", "outcome.ts", "publish.ts", "prompt.md"} {
 		if _, err := os.Stat(filepath.Join(taskDir, f)); err != nil {
 			t.Errorf("task code %s missing: %v", f, err)
 		}
@@ -148,9 +148,6 @@ func TestInstallVendorsSkillsTasksWorkflowAndLock(t *testing.T) {
 	tests, _ := filepath.Glob(filepath.Join(taskDir, "*.test.ts"))
 	if len(tests) != 0 {
 		t.Errorf("tests were vendored: %v", tests)
-	}
-	if info, _ := os.Stat(filepath.Join(taskDir, "push-fixes.sh")); info.Mode().Perm()&0o100 == 0 {
-		t.Error("push-fixes.sh is not executable")
 	}
 
 	wf := read(t, filepath.Join(repo, ".github/workflows/agent-review.yml"))

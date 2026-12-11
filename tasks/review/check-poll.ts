@@ -1,6 +1,5 @@
 #!/usr/bin/env bun
-import { writeFileSync } from "node:fs";
-import path from "node:path";
+import { writeOutcome } from "./outcome";
 
 interface CheckRun {
   name: string;
@@ -22,7 +21,7 @@ interface PollEnv {
   headSha: string;
   checkName: string;
   githubRunId: string;
-  reasonFile: string;
+  outDir: string;
   waitSeconds: number;
   graceSeconds: number;
   pollSeconds: number;
@@ -40,7 +39,7 @@ function readEnv(): PollEnv {
     headSha: required("HEAD_SHA"),
     checkName: required("CHECK_NAME"),
     githubRunId: required("GITHUB_RUN_ID"),
-    reasonFile: path.join(required("RUNNER_TEMP"), "failure_reason.txt"),
+    outDir: required("RUNNER_TEMP"),
     waitSeconds: Number(required("WAIT_SECONDS")),
     graceSeconds: Number(required("GRACE_SECONDS")),
     pollSeconds: Number(required("POLL_SECONDS")),
@@ -63,7 +62,7 @@ const FAIL = 1;
 
 export async function pollCheck(env: PollEnv): Promise<number> {
   const { repo, headSha, checkName } = env;
-  const reason = (text: string) => writeFileSync(env.reasonFile, `${text}\n`);
+  const reason = (text: string) => writeOutcome(env.outDir, { reason: text });
   const start = now();
   const deadline = start + env.waitSeconds;
   const graceEnd = start + env.graceSeconds;

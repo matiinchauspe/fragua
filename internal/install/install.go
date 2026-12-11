@@ -443,12 +443,7 @@ func copyTaskCode(assets fs.FS, src, dst string) error {
 		if err != nil {
 			return err
 		}
-		// An embedded file reports a read-only mode, so scripts are marked by suffix.
-		mode := os.FileMode(0o644)
-		if strings.HasSuffix(p, ".sh") {
-			mode = 0o755
-		}
-		return writeFile(filepath.Join(dst, rel), data, mode)
+		return writeFile(filepath.Join(dst, rel), data, 0o644)
 	})
 }
 

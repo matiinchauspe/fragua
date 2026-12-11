@@ -76,7 +76,8 @@ jobs:
           for found in "$BASE_DIR/.crisol/agent-workflows/review" "$BASE_DIR/.fragua/lock" "$BASE_DIR/.agents/skills/yun-review-work/SKILL.md"; do
             if [ ! -e "$found" ]; then
               path=${found#"$BASE_DIR"/}
-              printf '%s\n' "the base branch \`${BASE_REF}\` has no \`${path}\`; merge the fragua install into it first, then re-add \`agent:review\`" > "$RUNNER_TEMP/failure_reason.txt"
+              reason="the base branch \`${BASE_REF}\` has no \`${path}\`; merge the fragua install into it first, then re-add \`agent:review\`"
+              jq -n --arg reason "$reason" '{reason: $reason}' > "$RUNNER_TEMP/outcome.json"
               echo "::error::the base branch $BASE_REF has no $path"
               exit 1
             fi
@@ -164,55 +165,24 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Push the fixes with a lease
-        # Runs after a failed review too: a Run that did not converge still leaves
-        # its green prefix, and every step after this one stays on success() so no
-        # review is posted for it. Pushed with the App token, so CI re-runs.
-        if: always() && steps.publish-token.outcome == 'success'
+      - name: Publish the Outcome
+        # Runs from the base, not in `pr`, which is missing when the Review stops early.
+        if: always() && steps.publish-token.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') != ''
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
-        working-directory: pr
-        run: bash "$BASE_DIR/.crisol/agent-workflows/review/push-fixes.sh"
+          PR_DIR: ${{ github.workspace }}/pr
+        run: bun "$BASE_DIR/.crisol/agent-workflows/review/publish.ts"
 
-      - name: Post the review
+      - name: Block when the base cannot publish
+        if: always() && steps.publish-token.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') == ''
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
         run: |
           set -euo pipefail
-          if ! gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --input "$RUNNER_TEMP/review-request.json" --silent; then
-            printf '%s\n' "GitHub refused the review; the fixes, if any, are pushed" > "$RUNNER_TEMP/failure_reason.txt"
-            exit 1
-          fi
-
-      - name: Ask for a human on ESCALATED
-        env:
-          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
-        run: |
-          set -euo pipefail
-          if [ "$(cat "$RUNNER_TEMP/verdict.txt")" = "ESCALATED" ]; then
-            gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f 'labels[]=needs-a-human' --silent
-          fi
-
-      - name: Mark blocked and say why
-        if: failure() && steps.publish-token.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
-        run: |
-          set -euo pipefail
-          reason_file="$RUNNER_TEMP/failure_reason.txt"
-          [ -s "$reason_file" ] || echo "the run failed before giving a reason; see the log" > "$reason_file"
-          {
-            echo "The agent review stopped: $(cat "$reason_file")"
-            echo ""
-            echo "Run: $RUN_URL"
-            echo ""
-            echo "Re-add \`agent:review\` to retry."
-          } > "$RUNNER_TEMP/blocked-comment.md"
+          reason=$(jq -r '.reason // empty' "$RUNNER_TEMP/outcome.json" 2>/dev/null || true)
+          [ -n "$reason" ] || reason="the run failed before giving a reason; see the log"
+          printf 'The agent review stopped: %s\n\nRun: %s\n\nRe-add `agent:review` to retry.\n' "$reason" "$RUN_URL" > "$RUNNER_TEMP/blocked-comment.md"
           gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f 'labels[]=agent:blocked' --silent
           gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/comments" -F body=@"$RUNNER_TEMP/blocked-comment.md" --silent
-
-      - name: Remove in-progress
-        if: always() && steps.publish-token.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
-        run: gh api -X DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/agent%3Ain-progress" --silent || true
+          gh api -X DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/agent%3Ain-progress" --silent || true
+          exit 1

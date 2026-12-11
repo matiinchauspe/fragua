@@ -70,7 +70,7 @@ function poll(checkRuns: unknown[], env: Record<string, string> = {}, suites: un
   });
   let reason = "";
   try {
-    reason = readFileSync(path.join(tmp, "failure_reason.txt"), "utf8");
+    reason = (JSON.parse(readFileSync(path.join(tmp, "outcome.json"), "utf8")) as { reason: string }).reason;
   } catch {}
   return { code: proc.exitCode, stdout: proc.stdout.toString(), reason, seconds: (Date.now() - started) / 1000 };
 }
