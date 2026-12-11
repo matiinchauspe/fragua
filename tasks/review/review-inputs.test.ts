@@ -15,7 +15,11 @@ done
 fx="$FIXTURES"
 case "$1 $2" in
   "pr view") jq -r "$jq_expr" "$fx/pr.json" ;;
-  "api graphql") jq -r "$jq_expr" "$fx/graphql.json" ;;
+  "api graphql")
+    after=""
+    for a in "$@"; do case "$a" in after=*) after="\${a#after=}" ;; esac; done
+    echo "\${after:-first}" >> "$fx/graphql.log"
+    jq -r "$jq_expr" "$fx/graphql\${after:+-$after}.json" ;;
   "api --paginate") jq -r "$jq_expr" "$fx/comments.json" ;;
   api\\ repos/*/collaborators/*/permission)
     login=$(basename "$(dirname "$2")")
@@ -65,9 +69,18 @@ function prefetch(prBody: string, prAuthor = "writer") {
   });
   if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
   const read = (f: string) => readFileSync(path.join(tmp, "review-inputs", f), "utf8");
-  const lookupLog = path.join(fixtures, "lookups.log");
-  const lookups = existsSync(lookupLog) ? readFileSync(lookupLog, "utf8").split("\n").filter(Boolean) : [];
-  return { comments: read("comments.md"), threads: read("review-threads.md"), ticket: read("ticket.md"), prBody: read("pr-body.md"), lookups };
+  const lines = (log: string) => {
+    const file = path.join(fixtures, log);
+    return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+  };
+  return {
+    comments: read("comments.md"),
+    threads: read("review-threads.md"),
+    ticket: read("ticket.md"),
+    prBody: read("pr-body.md"),
+    lookups: lines("lookups.log"),
+    graphqlPages: lines("graphql.log"),
+  };
 }
 
 beforeEach(() => {
@@ -225,5 +238,102 @@ describe("review inputs", () => {
     const { lookups } = prefetch("closes #12", "writer");
 
     expect(lookups.sort()).toEqual(["other", "writer"]);
+  });
+
+  const c = (login: string, body: string) => ({ author: { login }, body });
+  const page = (hasNextPage: boolean, endCursor: string | null = null) => ({ hasNextPage, endCursor });
+  const pullRequest = (pr: unknown) => ({ data: { repository: { pullRequest: pr } } });
+
+  test("every page of reviews, of threads and of a thread's comments reaches review-threads.md, in order, through the writers rule", () => {
+    permissions({ writer: "write", maint: "maintain", "read-only-member": "read" });
+    write(
+      "graphql.json",
+      pullRequest({
+        reviews: { nodes: [{ author: { login: "writer" }, state: "COMMENTED", body: "review one" }], pageInfo: page(true, "reviews-2") },
+        reviewThreads: {
+          nodes: [
+            {
+              id: "thread-a",
+              path: "a.ts",
+              line: 1,
+              isResolved: false,
+              comments: { nodes: [c("writer", "a first")], pageInfo: page(true, "thread-a-2") },
+            },
+          ],
+          pageInfo: page(true, "threads-2"),
+        },
+      }),
+    );
+    write(
+      "graphql-reviews-2.json",
+      pullRequest({
+        reviews: {
+          nodes: [
+            { author: { login: "read-only-member" }, state: "COMMENTED", body: "READ-ONLY REVIEW" },
+            { author: { login: "maint" }, state: "APPROVED", body: "review two" },
+          ],
+          pageInfo: page(false),
+        },
+      }),
+    );
+    write(
+      "graphql-thread-a-2.json",
+      { data: { node: { comments: { nodes: [c("read-only-member", "READ-ONLY REPLY"), c("maint", "a second")], pageInfo: page(true, "thread-a-3") } } } },
+    );
+    write("graphql-thread-a-3.json", { data: { node: { comments: { nodes: [c("writer", "a third")], pageInfo: page(false) } } } });
+    write(
+      "graphql-threads-2.json",
+      pullRequest({
+        reviewThreads: {
+          nodes: [
+            { id: "thread-b", path: "b.ts", line: 2, isResolved: true, comments: { nodes: [c("maint", "b first")], pageInfo: page(false) } },
+            { id: "thread-c", path: "c.ts", line: 3, isResolved: false, comments: { nodes: [c("read-only-member", "ONLY READ-ONLY")], pageInfo: page(false) } },
+          ],
+          pageInfo: page(false),
+        },
+      }),
+    );
+
+    const { threads } = prefetch("body");
+
+    expect(threads).toBe(
+      "### Review by writer (COMMENTED)\n\nreview one\n\n" +
+        "### Review by maint (APPROVED)\n\nreview two\n\n" +
+        "### Thread on a.ts:1\n\n**writer**: a first\n\n**maint**: a second\n\n**writer**: a third\n\n" +
+        "### Thread on b.ts:2 (resolved)\n\n**maint**: b first\n\n",
+    );
+  });
+
+  test("a PR whose reviews and threads fit on one page is read in one call and written as before", () => {
+    permissions({ writer: "write", "read-only-member": "read" });
+    write(
+      "graphql.json",
+      pullRequest({
+        reviews: {
+          nodes: [
+            { author: { login: "writer" }, state: "CHANGES_REQUESTED", body: "fix it" },
+            { author: { login: "writer" }, state: "APPROVED", body: "" },
+          ],
+          pageInfo: page(false),
+        },
+        reviewThreads: {
+          nodes: [
+            {
+              id: "thread-a",
+              path: "a.ts",
+              line: null,
+              isResolved: false,
+              comments: { nodes: [c("writer", "here"), c("read-only-member", "NOT HERE")], pageInfo: page(false) },
+            },
+          ],
+          pageInfo: page(false),
+        },
+      }),
+    );
+
+    const { threads, graphqlPages } = prefetch("body");
+
+    expect(graphqlPages).toEqual(["first"]);
+    expect(threads).toBe("### Review by writer (CHANGES_REQUESTED)\n\nfix it\n\n### Thread on a.ts:outdated\n\n**writer**: here\n\n");
   });
 });
