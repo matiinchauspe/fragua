@@ -79,7 +79,18 @@ When `agent:review` is added, the workflow:
 - pushes the agent's fixes with a lease, so a push of yours made meanwhile wins;
 - posts a review whose verdict is **APPROVED** or **ESCALATED**, and asks for a human on ESCALATED.
 
-The agent's step never holds a GitHub token, and nothing merges automatically.
+The agent's step has no GitHub token in its environment, and nothing merges automatically.
+
+The agent starts without the checkout's own `.claude/settings*.json` and `.mcp.json`. Crisol hands
+the Claude token only to `claude`, but `review.ts` and `crisol` still carry it in their
+environment, and every step of the job runs as one user on one machine. So any code that runs
+during the Review can take the token from `/proc/<pid>/environ`, or rewrite the settings the next
+agent turn loads. That code includes an install script the pull request allows, a Gate, or the
+agent's own tools. It can also tamper with what the later steps run, or use the runner's `sudo` to
+read the job's memory, and either way reach the GitHub App's private key. That key outlives the job
+and can mint a push token for every repo the App is installed on. This is accepted only while the
+factory runs same-repo pull requests labelled by someone with triage rights. That label does not
+stop a poisoned dependency.
 
 The binary embeds the task code, the workflow template and the pinned Crisol version. The runner
 downloads that Crisol release and checks it against `checksums-linux.txt`. A repo moves to a new
