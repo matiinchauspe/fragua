@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { readOutcome, type Outcome } from "./outcome";
+import { bundlePath, readOutcome, type Outcome } from "./outcome";
 import { review, TEMPLATE_PATH } from "./review";
 import { fillTemplate } from "./template";
 
@@ -110,6 +110,11 @@ const plant = (value: unknown) => writeFileSync(extraction, `Review done.\n<outp
 const calls = (): string[][] => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
 const output = (name: string) => readFileSync(path.join(out, name), "utf8");
 const outcome = (): Outcome => readOutcome(out);
+function bundled(): { heads: string[]; requires: string[] } {
+  const listed = sh(repo, "bundle", "verify", bundlePath(out)).split("\n");
+  const after = (title: string) => listed.slice(listed.indexOf(title) + 1).filter((l) => /^[0-9a-f]{40}/.test(l)).map((l) => l.slice(0, 40));
+  return { heads: sh(repo, "bundle", "list-heads", bundlePath(out)).split("\n").map((l) => l.slice(0, 40)), requires: after("The bundle requires this ref:") };
+}
 const run = (over: Partial<Parameters<typeof review>[0]> = {}) => review({ inputsDir: inputs, outDir: out, env, cwd: repo, skillPath: skill, install: [], ...over });
 
 describe("review", () => {
@@ -135,6 +140,15 @@ describe("review", () => {
     expect(outcome().verdict).toBe("APPROVED");
     expect(outcome().tip).toBe(tip);
     expect(outcome().reason).toBeUndefined();
+  });
+
+  test("a kept fix leaves a bundle of head..tip beside the Outcome, and no ref behind in the checkout", async () => {
+    plant({ verdict: "APPROVED", summary: "Fixed.", findings: [] });
+
+    expect(await run()).toBe(0);
+
+    expect(bundled()).toEqual({ heads: [sh(repo, "rev-parse", "crisol/r1")], requires: [env.HEAD_SHA!] });
+    expect(sh(repo, "for-each-ref", "refs/fragua")).toBe("");
   });
 
   test("the stamp is read from lockPath, not from the PR checkout", async () => {
@@ -297,6 +311,15 @@ describe("review, when the Run does not verify", () => {
     expect(calls()).toHaveLength(1);
   });
 
+  test("the green prefix it keeps is bundled for publish", async () => {
+    env.FAKE_STATUS = "not-converged";
+    fixes(GOOD(1), BAD);
+
+    expect(await run()).toBe(1);
+
+    expect(bundled().heads).toEqual([outcome().tip!]);
+  });
+
   test("a commit after a dropped one is dropped too, even when it is green again", async () => {
     env.FAKE_STATUS = "not-converged";
     fixes(GOOD(1), BAD, GOOD(3));
@@ -316,6 +339,7 @@ describe("review, when the Run does not verify", () => {
 
     expect(outcome().tip).toBeUndefined();
     expect(reason()).toContain("No fix was pushed.");
+    expect(existsSync(bundlePath(out))).toBe(false);
   });
 
   test("the walk judges a commit by the Gates of the base, even when the commit empties them", async () => {
@@ -418,10 +442,12 @@ describe("review, when the Run does not verify", () => {
   test("outputs left by an earlier call never read as this one's", async () => {
     mkdirSync(out, { recursive: true });
     writeFileSync(path.join(out, "outcome.json"), JSON.stringify({ tip: "stale", verdict: "APPROVED", request: {} }));
+    writeFileSync(bundlePath(out), "stale bundle");
     env.FAKE_STATUS = "unverified";
 
     expect(await run()).toBe(1);
 
+    expect(existsSync(bundlePath(out))).toBe(false);
     expect(outcome().tip).toBeUndefined();
     noReview();
   });

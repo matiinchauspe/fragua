@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { readOutcome, writeOutcome } from "./outcome";
+import { bundleKept, bundlePath, writeOutcome } from "./outcome";
 import type { Outcome } from "./outcome";
 
 const ENTRY = path.join(import.meta.dir, "publish.ts");
@@ -21,6 +21,7 @@ if (process.env.FAIL_LABEL && line.includes("needs-a-human")) process.exit(1);
 
 let root: string;
 let origin: string;
+let reviewer: string;
 let clone: string;
 let out: string;
 let ghLog: string;
@@ -41,7 +42,7 @@ function publish(over: Record<string, string> = {}) {
       PATH: `${path.join(root, "bin")}:${process.env.PATH}`,
       HOME: process.env.HOME!,
       GH_LOG: ghLog,
-      RUNNER_TEMP: out,
+      OUTCOME_DIR: out,
       PR_DIR: clone,
       GH_REPO: "o/r",
       PR_NUMBER: "7",
@@ -58,6 +59,7 @@ function publish(over: Record<string, string> = {}) {
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "publish-test-"));
   origin = path.join(root, "origin.git");
+  reviewer = path.join(root, "reviewer");
   clone = path.join(root, "clone");
   out = path.join(root, "out");
   ghLog = path.join(root, "gh.log");
@@ -66,18 +68,30 @@ beforeEach(() => {
   chmodSync(path.join(root, "bin", "gh"), 0o755);
   mkdirSync(out);
   git(root, "init", "-q", "--bare", "-b", "main", origin);
-  git(root, "clone", "-q", origin, clone);
-  git(clone, "config", "user.email", "t@example.com");
-  git(clone, "config", "user.name", "t");
-  writeFileSync(path.join(clone, "a.txt"), "a\n");
-  git(clone, "add", ".");
-  git(clone, "commit", "-qm", "base");
-  git(clone, "push", "-q", "origin", "main:feature");
-  head = git(clone, "rev-parse", "HEAD");
-  writeFileSync(path.join(clone, "a.txt"), "fixed\n");
-  git(clone, "commit", "-qam", "fix");
-  tip = git(clone, "rev-parse", "HEAD");
+  git(root, "clone", "-q", origin, reviewer);
+  git(reviewer, "config", "user.email", "t@example.com");
+  git(reviewer, "config", "user.name", "t");
+  writeFileSync(path.join(reviewer, "a.txt"), "a\n");
+  git(reviewer, "add", ".");
+  git(reviewer, "commit", "-qm", "base");
+  git(reviewer, "push", "-q", "origin", "main:feature");
+  head = git(reviewer, "rev-parse", "HEAD");
+  tip = commit(reviewer, "a.txt", "fixed\n");
+  // The publish job's own checkout of the head: it has never seen the review job's commits.
+  git(root, "clone", "-q", "-b", "feature", origin, clone);
 });
+
+function commit(cwd: string, file: string, text: string): string {
+  writeFileSync(path.join(cwd, file), text);
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-qm", `edit ${file}`);
+  return git(cwd, "rev-parse", "HEAD");
+}
+
+function handOn(outcome: Outcome, bundleFrom = head) {
+  writeOutcome(out, outcome);
+  if (typeof outcome.tip === "string" && outcome.tip !== head) bundleKept(reviewer, bundleFrom, outcome.tip, out);
+}
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -88,6 +102,7 @@ const calls = (): { args: string[]; stdin: string }[] =>
   existsSync(ghLog) ? readFileSync(ghLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
 const posted = () => calls().map((c) => c.args.join(" "));
 const reviews = () => calls().filter((c) => c.args.join(" ").includes("/pulls/7/reviews"));
+const reasonPosted = () => comment()?.replace(/^body=The agent review stopped: /, "").split(`\n\nRun: `)[0];
 const comment = () => calls().find((c) => c.args.join(" ").includes("/issues/7/comments"))?.args.find((a) => a.startsWith("body="));
 const IN_PROGRESS = "api -X DELETE repos/o/r/issues/7/labels/agent%3Ain-progress --silent";
 const BLOCKED = "api -X POST repos/o/r/issues/7/labels -f labels[]=agent:blocked --silent";
@@ -104,9 +119,16 @@ function pushByHuman(): string {
   return git(human, "rev-parse", "HEAD");
 }
 
+const NO_REASON_COMMENT = `body=The agent review stopped: the run failed before giving a reason; see the log\n\nRun: ${RUN_URL}\n\nRe-add \`agent:review\` to retry.\n`;
+
+function orphanCommit(): string {
+  git(reviewer, "checkout", "-q", "--orphan", "rewritten");
+  return commit(reviewer, "a.txt", "rewritten\n");
+}
+
 describe("publish.ts", () => {
-  test("a verified Outcome pushes the fixes, posts the review and takes in-progress off", () => {
-    writeOutcome(out, verified());
+  test("a verified Outcome pushes the fixes from its bundle, posts the review and takes in-progress off", () => {
+    handOn(verified());
 
     expect(publish().exitCode).toBe(0);
 
@@ -117,7 +139,7 @@ describe("publish.ts", () => {
   });
 
   test("ESCALATED adds needs-a-human after the review", () => {
-    writeOutcome(out, verified({ verdict: "ESCALATED" }));
+    handOn(verified({ verdict: "ESCALATED" }));
 
     expect(publish().exitCode).toBe(0);
 
@@ -130,12 +152,11 @@ describe("publish.ts", () => {
 
   test("a push made during the Review fails the lease: blocked with the exact comment, no review, human's work intact", () => {
     const humanTip = pushByHuman();
-    writeOutcome(out, verified());
+    handOn(verified());
 
     expect(publish().exitCode).toBe(1);
 
     expect(remoteTip()).toBe(humanTip);
-    expect(readOutcome(out).reason).toBe("Branch advanced during review run");
     expect(reviews()).toHaveLength(0);
     expect(posted()).toHaveLength(3);
     expect(posted()[0]).toBe(BLOCKED);
@@ -145,55 +166,109 @@ describe("publish.ts", () => {
   });
 
   test("a push that fails for another reason does not blame the human", () => {
-    writeOutcome(out, verified());
+    handOn(verified());
 
     expect(publish({ REMOTE_URL: path.join(root, "missing.git") }).exitCode).toBe(1);
 
-    expect(readOutcome(out).reason).toStartWith("the push failed:");
+    expect(reasonPosted()).toStartWith("the push failed:");
     expect(reviews()).toHaveLength(0);
     expect(posted()).toContain(BLOCKED);
   });
 
   test("a review GitHub refuses blocks with its reason; the fixes stay pushed", () => {
-    writeOutcome(out, verified());
+    handOn(verified());
 
     expect(publish({ REFUSE_REVIEW: "1" }).exitCode).toBe(1);
 
     expect(remoteTip()).toBe(tip);
-    expect(readOutcome(out).reason).toBe("GitHub refused the review; the fixes, if any, are pushed");
-    expect(comment()).toContain("The agent review stopped: GitHub refused the review; the fixes, if any, are pushed\n");
+    expect(reasonPosted()).toBe("GitHub refused the review; the fixes, if any, are pushed");
     expect(posted()).toContain(BLOCKED);
     expect(posted().at(-1)).toBe(IN_PROGRESS);
   });
 
   test("a label that fails on ESCALATED blocks with the fallback reason", () => {
-    writeOutcome(out, verified({ verdict: "ESCALATED" }));
+    handOn(verified({ verdict: "ESCALATED" }));
 
     expect(publish({ FAIL_LABEL: "1" }).exitCode).toBe(1);
 
-    expect(comment()).toContain("The agent review stopped: the run failed before giving a reason; see the log\n");
+    expect(comment()).toBe(NO_REASON_COMMENT);
   });
 
   test("a tip that does not descend from HEAD_SHA is refused: nothing is pushed, no review, blocked", () => {
-    git(clone, "checkout", "-q", "--orphan", "rewritten");
-    writeFileSync(path.join(clone, "a.txt"), "rewritten\n");
-    git(clone, "add", ".");
-    git(clone, "commit", "-qm", "rewritten");
-    writeOutcome(out, verified({ tip: git(clone, "rev-parse", "HEAD") }));
+    handOn(verified({ tip: orphanCommit() }));
 
     expect(publish().exitCode).toBe(1);
 
     expect(remoteTip()).toBe(head);
-    expect(readOutcome(out).reason).toContain("does not descend from the head");
+    expect(reasonPosted()).toContain("does not descend from the head");
     expect(reviews()).toHaveLength(0);
     expect(posted()).toContain(BLOCKED);
+  });
+
+  test("the head sha comes from start: one the Outcome carries is ignored", () => {
+    const forged = orphanCommit();
+    const forgedTip = commit(reviewer, "a.txt", "forged fix\n");
+    handOn({ ...verified({ tip: forgedTip }), headSha: forged } as Outcome);
+
+    expect(publish().exitCode).toBe(1);
+
+    expect(remoteTip()).toBe(head);
+    expect(reasonPosted()).toBe(`the kept tip \`${forgedTip}\` does not descend from the head \`${head}\` the review started from; nothing was pushed`);
+  });
+
+  test("an Outcome that names another head still pushes with the lease against start's head", () => {
+    handOn({ ...verified(), headSha: "0".repeat(40) } as Outcome);
+
+    expect(publish().exitCode).toBe(0);
+
+    expect(remoteTip()).toBe(tip);
+  });
+
+  test("a bundle that is not a bundle is refused: nothing is pushed, no review, blocked", () => {
+    handOn(verified());
+    writeFileSync(bundlePath(out), "not a bundle\n");
+
+    expect(publish().exitCode).toBe(1);
+
+    expect(remoteTip()).toBe(head);
+    expect(reasonPosted()).toBe(`the Outcome's bundle fails \`git bundle verify\` against the head \`${head}\`; nothing was pushed`);
+    expect(reviews()).toHaveLength(0);
+  });
+
+  test("a bundle that needs a commit the head does not have fails verify and is refused", () => {
+    const unseen = commit(reviewer, "b.txt", "never pushed\n");
+    const above = commit(reviewer, "a.txt", "on top of it\n");
+    handOn(verified({ tip: above }), unseen);
+
+    expect(publish().exitCode).toBe(1);
+
+    expect(remoteTip()).toBe(head);
+    expect(reasonPosted()).toContain("fails `git bundle verify`");
+  });
+
+  test("a kept tip with no bundle beside it is refused", () => {
+    writeOutcome(out, verified());
+
+    expect(publish().exitCode).toBe(1);
+
+    expect(remoteTip()).toBe(head);
+    expect(reasonPosted()).toBe(`the Outcome keeps \`${tip}\` but carries no bundle of it; nothing was pushed`);
+  });
+
+  test("a kept tip that is not a commit sha never reaches git", () => {
+    writeOutcome(out, verified({ tip: "--upload-pack=touch /tmp/pwned" }));
+
+    expect(publish().exitCode).toBe(1);
+
+    expect(remoteTip()).toBe(head);
+    expect(reasonPosted()).toBe("the Outcome names a kept tip that is not a commit sha; nothing was pushed");
   });
 
   test.each([
     ["no kept tip", undefined],
     ["a tip equal to the head", "head"],
   ])("%s skips the push and still posts the review", (_, which) => {
-    writeOutcome(out, verified({ tip: which === undefined ? undefined : head }));
+    handOn(verified({ tip: which === undefined ? undefined : head }));
 
     expect(publish().exitCode).toBe(0);
 
@@ -202,7 +277,7 @@ describe("publish.ts", () => {
   });
 
   test("a Review that did not converge pushes its green prefix, posts no review and blocks with its reason", () => {
-    writeOutcome(out, { tip, reason: "the Crisol Run ended not-converged: Gates still red\n\nPushed to the branch" });
+    handOn({ tip, reason: "the Crisol Run ended not-converged: Gates still red\n\nPushed to the branch" });
 
     expect(publish().exitCode).toBe(1);
 
@@ -211,18 +286,35 @@ describe("publish.ts", () => {
     expect(comment()).toBe(`body=The agent review stopped: the Crisol Run ended not-converged: Gates still red\n\nPushed to the branch\n\nRun: ${RUN_URL}\n\nRe-add \`agent:review\` to retry.\n`);
   });
 
-  test("an Outcome with no reason and no review blocks with the fallback, and an unset HEAD_SHA is no hindrance", () => {
+  test.each([
+    ["missing", undefined],
+    ["not JSON", "{ not json"],
+    ["not an object", "null"],
+  ])("an Outcome that is %s blocks with the no-reason message and takes in-progress off", (_, body) => {
+    if (body !== undefined) writeFileSync(path.join(out, "outcome.json"), body);
+
+    expect(publish().exitCode).toBe(1);
+
+    expect(comment()).toBe(NO_REASON_COMMENT);
+    expect(posted()).toContain(BLOCKED);
+    expect(posted().at(-1)).toBe(IN_PROGRESS);
+    expect(remoteTip()).toBe(head);
+  });
+
+  test("with no head from start it blocks with that reason and pushes nothing", () => {
+    handOn(verified());
+
     expect(publish({ HEAD_SHA: "" }).exitCode).toBe(1);
 
-    expect(comment()).toBe(`body=The agent review stopped: the run failed before giving a reason; see the log\n\nRun: ${RUN_URL}\n\nRe-add \`agent:review\` to retry.\n`);
-    expect(posted()).toContain(BLOCKED);
+    expect(remoteTip()).toBe(head);
+    expect(reasonPosted()).toBe("the head of `feature` could not be read when the Review started, so nothing was reviewed");
     expect(posted().at(-1)).toBe(IN_PROGRESS);
   });
 
   test("a reason written by the installed-base check is the comment's", () => {
     writeFileSync(path.join(out, "outcome.json"), JSON.stringify({ reason: "the base branch `main` has no `.fragua/lock`; merge the fragua install into it first, then re-add `agent:review`" }));
 
-    expect(publish({ HEAD_SHA: "", PR_DIR: path.join(root, "no-such-dir") }).exitCode).toBe(1);
+    expect(publish({ PR_DIR: path.join(root, "no-such-dir") }).exitCode).toBe(1);
 
     expect(comment()).toContain("The agent review stopped: the base branch `main` has no `.fragua/lock`; merge the fragua install");
   });

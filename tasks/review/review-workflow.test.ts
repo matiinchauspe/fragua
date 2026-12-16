@@ -14,6 +14,14 @@ function step(name: string, source = text): string {
   return lines.slice(start, end < 0 ? undefined : end).join("\n");
 }
 
+function job(id: string): string {
+  const lines = text.split("\n");
+  const start = lines.findIndex((l) => l === `  ${id}:`);
+  if (start < 0) throw new Error(`no job named "${id}" in workflows/review.yml`);
+  const end = lines.findIndex((l, i) => i > start && /^  [\w-]+:$/.test(l));
+  return lines.slice(start, end < 0 ? undefined : end).join("\n");
+}
+
 const stepNames = (source = text) => [...source.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
 
 function script(name: string): string {
@@ -166,7 +174,7 @@ describe("the review workflow", () => {
   });
 
   test("a job-level default working directory breaks that invariant", () => {
-    const runsOn = "    runs-on: ubuntu-latest\n";
+    const runsOn = "    timeout-minutes: 80\n";
     for (const defaults of [
       "    defaults:\n      run:\n        working-directory: pr\n",
       "    defaults: # every step\n      run:\n        working-directory: pr # the checkout\n",
@@ -253,12 +261,12 @@ describe("the review workflow", () => {
   test("a BUN_ variable in any env breaks that invariant", () => {
     const fixtures = [
       edited("          PR_DIR: ${{ github.workspace }}/pr\n" + PREFETCH_RUN, "          PR_DIR: ${{ github.workspace }}/pr\n          BUN_OPTIONS: --preload ./pr/evil.ts\n" + PREFETCH_RUN),
-      edited("        working-directory: pr\n", "        working-directory: pr\n        env: { BUN_INSTALL: ./pr }\n"),
-      edited("      BASE_DIR: ${{ github.workspace }}/base\n", "      BASE_DIR: ${{ github.workspace }}/base\n      BUN_OPTIONS: --preload ./pr/evil.ts\n"),
+      edited("      - name: Checkout the pull request\n", "      - name: Checkout the pull request\n        env: { BUN_INSTALL: ./pr }\n"),
+      edited("      CHECK_NAME: @@CHECK_NAME@@\n", "      CHECK_NAME: @@CHECK_NAME@@\n      BUN_OPTIONS: --preload ./pr/evil.ts\n"),
       edited("jobs:\n", "env:\n  BUN_OPTIONS: --preload ./pr/evil.ts\njobs:\n"),
       edited("jobs:\n", "env: { BUN_CONFIG_REGISTRY: https://example.test }\njobs:\n"),
       prefetchRunning(`BUN_OPTIONS="--preload ./pr/evil.ts" ${ENTRY}`),
-      edited('>> "$GITHUB_ENV"', '>> "$GITHUB_ENV"\n          echo "BUN_OPTIONS=--preload ./pr/evil.ts" >> "$GITHUB_ENV"'),
+      edited('>> "$GITHUB_PATH"', '>> "$GITHUB_PATH"\n          echo "BUN_OPTIONS=--preload ./pr/evil.ts" >> "$GITHUB_ENV"'),
     ];
     for (const fixture of fixtures) expect(entryCwdViolations(fixture).join("\n")).toContain("BUN_");
   });
@@ -267,7 +275,7 @@ describe("the review workflow", () => {
     const fixtures = [
       edited("jobs:\n", "env:\n  BASE_DIR: ${{ github.workspace }}/pr\njobs:\n"),
       edited("          PR_DIR: ${{ github.workspace }}/pr\n" + PREFETCH_RUN, "          PR_DIR: ${{ github.workspace }}/pr\n          BASE_DIR: ${{ github.workspace }}/pr\n" + PREFETCH_RUN),
-      edited("run: echo \"HEAD_SHA=$(git rev-parse HEAD)\" >> \"$GITHUB_ENV\"", 'run: echo "BASE_DIR=$GITHUB_WORKSPACE/pr" >> "$GITHUB_ENV"'),
+      edited('echo "sha=$sha" >> "$GITHUB_OUTPUT"', 'echo "BASE_DIR=$GITHUB_WORKSPACE/pr" >> "$GITHUB_ENV"'),
       prefetchRunning('BASE_DIR="$GITHUB_WORKSPACE/pr"', ENTRY),
       prefetchRunning('export BASE_DIR="$GITHUB_WORKSPACE/pr"', ENTRY),
     ];
@@ -343,12 +351,13 @@ describe("the review workflow", () => {
     }
   });
 
-  test("one step publishes the Outcome, after the publish token and the agent", () => {
-    const names = stepNames();
-    const publish = step("Publish the Outcome");
-    expect(names.indexOf("Publish the Outcome")).toBe(names.indexOf("Mint the publish token") + 1);
-    expect(names.indexOf("Mint the publish token")).toBeGreaterThan(names.indexOf("Review the pull request"));
-    expect(publish).toContain("GH_TOKEN: ${{ steps.publish-token.outputs.token }}");
+  test("one step publishes the Outcome, in the publish job, after its token", () => {
+    const names = stepNames(job("publish"));
+    expect(names.filter((name) => name === "Publish the Outcome")).toHaveLength(1);
+    expect(names.indexOf("Mint the publish token")).toBe(0);
+    expect(names.indexOf("Publish the Outcome")).toBeGreaterThan(names.indexOf("Take the Outcome"));
+    expect(stepNames(job("review"))).not.toContain("Publish the Outcome");
+    expect(step("Publish the Outcome")).toContain("GH_TOKEN: ${{ steps.publish-token.outputs.token }}");
   });
 
   test("the fallback blocks, comments and clears in-progress, in the words blockedComment() uses", () => {
@@ -358,7 +367,7 @@ describe("the review workflow", () => {
     expect(fallback).toContain("GH_TOKEN: ${{ steps.publish-token.outputs.token }}");
     expect(fallback).toContain("labels[]=agent:blocked");
     expect(fallback).toContain("labels/agent%3Ain-progress");
-    expect(fallback).toContain('"$RUNNER_TEMP/outcome.json"');
+    expect(fallback).toContain('"$OUTCOME_DIR/outcome.json"');
     const comment = blockedComment("REASON", "URL").replace("REASON", "%s").replace("URL", "%s").replaceAll("\n", "\\n");
     expect(fallback).toContain(`printf '${comment}'`);
     expect(fallback).toContain(`reason="${NO_REASON}"`);
@@ -392,5 +401,145 @@ describe("the review workflow", () => {
 
   test("no step reads or writes the files the Outcome replaced", () => {
     for (const file of ["failure_reason.txt", "verdict.txt", "green-prefix.txt", "review-request.json", "push-fixes"]) expect(text).not.toContain(file);
+  });
+});
+
+type JobStep = { name?: string; id?: string; if?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
+type Job = { needs?: string | string[]; if?: string; "runs-on"?: string; env?: Record<string, unknown>; outputs?: Record<string, string>; steps: JobStep[] };
+const jobsOf = (source = text) => (parseWorkflow(source) as unknown as { jobs: Record<string, Job> }).jobs;
+const jobs = jobsOf();
+const stepOf = (id: string, name: string) => {
+  const found = jobs[id]!.steps.find((s) => s.name === name);
+  if (found === undefined) throw new Error(`job "${id}" has no step named "${name}"`);
+  return found;
+};
+
+const appSecretsIn = (id: string, source = text) => JSON.stringify(jobsOf(source)[id]).match(/FACTORY_APP_\w+/g) ?? [];
+
+function jobRuns(id: string, results: Record<string, string>): boolean {
+  const expr = jobs[id]!.if!;
+  const js = expr
+    .replace(/\balways\(\)/g, "true")
+    .replace(/needs\.([\w-]+)\.result/g, (_, need: string) => {
+      if (!(need in results)) throw new Error(`job "${id}" reads needs.${need}.result, which the test does not set`);
+      return JSON.stringify(results[need]);
+    })
+    .replace(/(?<![!=])==(?!=)/g, "===");
+  return new Function(`return (${js});`)() as boolean;
+}
+
+function recordHead(gh: string): string {
+  const root = mkdtempSync(path.join(tmpdir(), "record-head-"));
+  mkdirSync(path.join(root, "bin"));
+  writeFileSync(path.join(root, "bin", "gh"), `#!/usr/bin/env bash\necho "$*" >> "${root}/gh.log"\n${gh}\n`);
+  Bun.spawnSync(["chmod", "+x", path.join(root, "bin", "gh")]);
+  const output = path.join(root, "output");
+  writeFileSync(output, "");
+  const body = stepOf("start", "Record the head sha").run!;
+  const proc = Bun.spawnSync(["bash", "-e", "-c", body], {
+    env: { PATH: `${path.join(root, "bin")}:${process.env.PATH}`, GH_REPO: "o/r", BRANCH: "feat/x", GITHUB_OUTPUT: output },
+  });
+  const result = { exitCode: proc.exitCode, output: readFileSync(output, "utf8"), calls: readFileSync(path.join(root, "gh.log"), "utf8") };
+  rmSync(root, { recursive: true, force: true });
+  if (result.exitCode !== 0) throw new Error(`Record the head sha exited ${result.exitCode}`);
+  return `${result.calls}${result.output}`;
+}
+
+const SHA = "a".repeat(40);
+const callsBun = (source: string) => new RegExp(BUN_CALL.source, "m").test(source);
+
+describe("a Review runs as three jobs", () => {
+  test("the review job references no FACTORY_APP_* secret; start and publish do", () => {
+    expect(Object.keys(jobs)).toEqual(["start", "review", "publish"]);
+    expect(appSecretsIn("review")).toEqual([]);
+    expect(appSecretsIn("start")).toContain("FACTORY_APP_PRIVATE_KEY");
+    expect(appSecretsIn("publish")).toContain("FACTORY_APP_PRIVATE_KEY");
+    expect(JSON.stringify((parseWorkflow(text) as { env?: unknown }).env ?? {})).not.toContain("secrets.");
+  });
+
+  test("a FACTORY_APP_* secret anywhere in the review job breaks that invariant", () => {
+    const fixtures = [
+      edited("          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n", "          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n          KEY: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}\n"),
+      edited("      CHECK_NAME: @@CHECK_NAME@@\n", "      CHECK_NAME: @@CHECK_NAME@@\n      APP: ${{ secrets.FACTORY_APP_ID }}\n"),
+    ];
+    for (const fixture of fixtures) expect(appSecretsIn("review", fixture)).not.toEqual([]);
+  });
+
+  test("start checks out nothing and runs no PR code: no checkout, no bun, no PR path", () => {
+    const start = job("start");
+    expect(jobs.start!.steps.map((s) => s.uses ?? "run")).toEqual(["actions/create-github-app-token@v2", "run", "run"]);
+    expect(start).not.toContain("actions/checkout");
+    expect(callsBun(start)).toBe(false);
+    expect(start).not.toContain("/pr");
+  });
+
+  test("start mints the start token and swaps the labels as before", () => {
+    expect(stepOf("start", "Mint the start token").with).toMatchObject({ "permission-pull-requests": "write" });
+    const swap = stepOf("start", "Start");
+    expect(swap.env).toEqual({ GH_TOKEN: "${{ steps.start-token.outputs.token }}" });
+    expect(swap.run).toContain("labels/agent%3Areview");
+    expect(swap.run).toContain("labels/agent%3Ablocked");
+    expect(swap.run).toContain("labels[]=agent:in-progress");
+  });
+
+  test("start outputs the branch's current head sha, read from the API", () => {
+    expect(jobs.start!.outputs).toEqual({ "head-sha": "${{ steps.head.outputs.sha }}" });
+    expect(stepOf("start", "Record the head sha").id).toBe("head");
+    expect(recordHead(`echo ${SHA}`)).toBe(`api repos/o/r/git/ref/heads/feat/x --jq .object.sha\nsha=${SHA}\n`);
+  });
+
+  test("a head that cannot be read, or reads as something other than a sha, is output empty and start still succeeds", () => {
+    expect(recordHead("exit 1")).toEndWith("\nsha=\n");
+    expect(recordHead('echo "$(printf "x\\nINJECTED=1")"')).toEndWith("\nsha=\n");
+  });
+
+  test("review needs start's head, checks out that sha and reviews it", () => {
+    expect(jobs.review!.needs).toBe("start");
+    expect(jobs.review!.if).toBe("needs.start.outputs.head-sha != ''");
+    expect(jobs.review!.env!.HEAD_SHA).toBe("${{ needs.start.outputs.head-sha }}");
+    expect(stepOf("review", "Checkout the pull request").with).toMatchObject({ ref: "${{ needs.start.outputs.head-sha }}", path: "pr", "persist-credentials": false });
+    expect(job("review")).not.toContain("github.event.pull_request.head.sha");
+    expect(text).not.toContain("ref: ${{ github.event.pull_request.head.ref }}");
+  });
+
+  test("review uploads the Outcome as an artifact, outcome.json and the bundle, however it ended", () => {
+    const upload = stepOf("review", "Hand on the Outcome");
+    expect(upload.if).toBe("always()");
+    expect(upload.uses).toBe("actions/upload-artifact@v4");
+    expect(upload.with!.name).toBe("outcome");
+    expect(String(upload.with!.path).trim().split("\n")).toEqual(["${{ runner.temp }}/outcome.json", "${{ runner.temp }}/fixes.bundle"]);
+    expect(stepNames(job("review")).at(-1)).toBe("Hand on the Outcome");
+    expect(step("Review the pull request")).toContain('--out "$RUNNER_TEMP"');
+  });
+
+  test("publish runs on a runner of its own whenever start succeeded, whatever review did", () => {
+    expect(jobs.publish!.needs).toEqual(["start", "review"]);
+    expect(jobs.publish!["runs-on"]).toBe("ubuntu-latest");
+    for (const review of ["success", "failure", "skipped", "cancelled"]) expect(jobRuns("publish", { start: "success", review })).toBe(true);
+    for (const start of ["failure", "skipped", "cancelled"]) expect(jobRuns("publish", { start, review: "skipped" })).toBe(false);
+  });
+
+  test("publish runs the task code from the base checkout and checks the head out as data only", () => {
+    expect(stepOf("publish", "Checkout the base").with).toMatchObject({ ref: "${{ github.event.pull_request.base.ref }}", path: "base", "persist-credentials": false });
+    const head = stepOf("publish", "Checkout the head");
+    expect(head.with).toMatchObject({ ref: "${{ needs.start.outputs.head-sha }}", path: "pr", "persist-credentials": false });
+    expect(jobs.publish!.env!.BASE_DIR).toBe("${{ github.workspace }}/base");
+    const runs = jobs.publish!.steps.flatMap((s) => (s.run === undefined ? [] : [s.run]));
+    expect(runs.filter(callsBun)).toEqual(['bun "$BASE_DIR/.crisol/agent-workflows/review/publish.ts"']);
+  });
+
+  test("publish takes the head sha from start and the Outcome from the artifact", () => {
+    expect(jobs.publish!.env!.HEAD_SHA).toBe("${{ needs.start.outputs.head-sha }}");
+    expect(jobs.publish!.env!.BRANCH).toBe("${{ github.event.pull_request.head.ref }}");
+    const take = stepOf("publish", "Take the Outcome");
+    expect(take.uses).toBe("actions/download-artifact@v4");
+    expect(take.with).toEqual({ name: "outcome", path: "${{ runner.temp }}/outcome" });
+    expect(stepOf("publish", "Publish the Outcome").env!.OUTCOME_DIR).toBe("${{ runner.temp }}/outcome");
+    expect(stepOf("publish", "Block when the base cannot publish").env!.OUTCOME_DIR).toBe("${{ runner.temp }}/outcome");
+  });
+
+  test("a missing artifact does not stop the publish step", () => {
+    expect((stepOf("publish", "Take the Outcome") as { "continue-on-error"?: boolean })["continue-on-error"]).toBe(true);
+    expect(stepOf("publish", "Publish the Outcome").if).toStartWith("always() && ");
   });
 });
