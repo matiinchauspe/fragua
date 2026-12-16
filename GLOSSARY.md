@@ -9,5 +9,5 @@ One execution of the `review` Task on a pull request, from the `agent:review` la
 _Avoid_: run, job, workflow run
 
 **Outcome**:
-What a Review ends in: the fixes it keeps (the tip it pushes), its Verdict or the reason it blocked, and what it publishes — the review, the labels and the comment.
+What a Review ends in: the fixes it keeps (the tip it pushes, carried as its commits), its Verdict or the reason it blocked, and what it publishes — the review, the labels and the comment.
 _Avoid_: Run outcome, result
