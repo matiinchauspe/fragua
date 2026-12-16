@@ -87,8 +87,10 @@ and posts the review. Only `start` and `publish` hold the GitHub App's key, and 
 from the pull request. `publish` reads what `review` hands it as untrusted: it takes the head from
 `start`, and refuses commits that fail `git bundle verify` or do not descend from that head. The
 `review` job can also write the run's artifacts and Actions cache entries, so `publish` restores
-nothing from them except the Outcome, which it reads as untrusted. A re-run of `publish` is refused:
-it would reuse the first attempt's head and Outcome.
+nothing from them except the Outcome, which it reads as untrusted. Every re-run of a Review is
+refused, from Actions' "Re-run all jobs" or "Re-run failed jobs" alike: it would reuse the first
+attempt's head and Outcome, so `review` does not run again and `publish` blocks. To retry, re-add
+`agent:review`.
 
 What remains is inside the `review` job. The agent starts without the checkout's own
 `.claude/settings*.json` and `.mcp.json`. Crisol hands the Claude token only to `claude`, but

@@ -33,7 +33,7 @@ function script(name: string): string {
   return body.map((l) => l.slice(indent)).join("\n");
 }
 
-type RunState = { jobFailed: boolean; outcomes: Record<string, string>; files: string[] };
+type RunState = { jobFailed: boolean; outcomes: Record<string, string>; outputs?: Record<string, string> };
 
 // Mirrors Actions for the expressions this workflow uses: an if: with no status function is
 // implicitly success() && (...). An unknown step id throws, where Actions would read it as ''
@@ -52,13 +52,13 @@ function runs(name: string, state: RunState): boolean {
       if (!(id in state.outcomes)) throw new Error(`step "${name}" reads steps.${id}, which the test state does not set`);
       return JSON.stringify(state.outcomes[id]);
     })
-    .replace(/hashFiles\('([^']+)'\)/g, (_, file: string) => JSON.stringify(state.files.includes(file) ? "hash" : ""))
+    .replace(/steps\.([\w-]+)\.outputs\.([\w-]+)/g, (_, id: string, key: string) => JSON.stringify(state.outputs?.[`${id}.${key}`] ?? ""))
     .replace(/(?<![!=])==(?!=)/g, "===")
     .replace(/!=(?!=)/g, "!==");
   return new Function(`return (${js});`)() as boolean;
 }
 
-const PUBLISH_TS = "base/.crisol/agent-workflows/review/publish.ts";
+const CURRENT = { "entry.current": "true" };
 const PUBLISH_STEPS = ["Publish the Outcome", "Block when the base cannot publish"];
 const publishing = (state: RunState) => PUBLISH_STEPS.filter((name) => runs(name, state));
 
@@ -126,15 +126,33 @@ const prefetchRunning = (...commands: string[]) =>
 const PREFETCH_STEP = ["      - name: Prefetch the review inputs", "        env:", "          GH_TOKEN: ${{ github.token }}", "          PR_DIR: ${{ github.workspace }}/pr", PREFETCH_RUN, ""].join("\n");
 const prefetchAs = (...lines: string[]) => edited(PREFETCH_STEP, [...lines, ""].join("\n"));
 
-function installedBaseCheck(files: string[]): { exitCode: number; reason: string | undefined } {
-  const root = mkdtempSync(path.join(tmpdir(), "installed-base-"));
+const PUBLISH_ENTRY = ".crisol/agent-workflows/review/publish.ts";
+const CURRENT_PUBLISH = readFileSync(path.join(import.meta.dir, "publish.ts"), "utf8");
+const OLD_PUBLISH = [
+  "function readEnv(): PublishEnv {",
+  "  return {",
+  '    repo: required("GH_REPO"),',
+  '    outDir: required("RUNNER_TEMP"),',
+  '    headSha: optional("HEAD_SHA"),',
+  "  };",
+  "}",
+  "",
+].join("\n");
+
+function baseWith(root: string, files: string[], publishSource = CURRENT_PUBLISH): string {
   const base = path.join(root, "base");
-  const temp = path.join(root, "temp");
-  mkdirSync(temp, { recursive: true });
   for (const file of files) {
     mkdirSync(path.dirname(path.join(base, file)), { recursive: true });
-    writeFileSync(path.join(base, file), "");
+    writeFileSync(path.join(base, file), file === PUBLISH_ENTRY ? publishSource : "");
   }
+  return base;
+}
+
+function installedBaseCheck(files: string[], publishSource?: string): { exitCode: number; reason: string | undefined } {
+  const root = mkdtempSync(path.join(tmpdir(), "installed-base-"));
+  const base = baseWith(root, files, publishSource);
+  const temp = path.join(root, "temp");
+  mkdirSync(temp, { recursive: true });
   const proc = Bun.spawnSync(["bash", "-c", script("Require an installed base")], {
     env: { PATH: process.env.PATH, BASE_DIR: base, BASE_REF: "main", RUNNER_TEMP: temp },
     stdout: "pipe",
@@ -144,6 +162,50 @@ function installedBaseCheck(files: string[]): { exitCode: number; reason: string
   const reason = existsSync(outcome) ? JSON.parse(readFileSync(outcome, "utf8")).reason : undefined;
   rmSync(root, { recursive: true, force: true });
   return { exitCode: proc.exitCode, reason };
+}
+
+const OLD_BASE_REASON =
+  "the base branch `main` carries an older fragua install whose `.crisol/agent-workflows/review/publish.ts` predates the three-job Review; merge the fragua upgrade into it first, then re-add `agent:review`";
+const MISSING_PUBLISH_REASON =
+  "the base branch `main` carries an older fragua install without `.crisol/agent-workflows/review/publish.ts`; merge the fragua upgrade into it first, then re-add `agent:review`";
+
+function runPublishJobOn(publishSource: string | undefined, outcomeReason?: string): { current: string; steps: string[]; comment: string | undefined } {
+  const root = mkdtempSync(path.join(tmpdir(), "publish-side-"));
+  const base = baseWith(root, publishSource === undefined ? [] : [PUBLISH_ENTRY], publishSource);
+  const temp = path.join(root, "temp");
+  const outcomeDir = path.join(temp, "outcome");
+  mkdirSync(outcomeDir, { recursive: true });
+  if (outcomeReason !== undefined) writeFileSync(path.join(outcomeDir, "outcome.json"), JSON.stringify({ reason: outcomeReason }));
+  mkdirSync(path.join(root, "bin"));
+  writeFileSync(path.join(root, "bin", "gh"), "#!/usr/bin/env bash\nexit 0\n");
+  Bun.spawnSync(["chmod", "+x", path.join(root, "bin", "gh")]);
+  const output = path.join(root, "output");
+  writeFileSync(output, "");
+  const env = {
+    PATH: `${path.join(root, "bin")}:${process.env.PATH}`,
+    BASE_DIR: base,
+    BASE_REF: "main",
+    RUNNER_TEMP: temp,
+    OUTCOME_DIR: outcomeDir,
+    GITHUB_OUTPUT: output,
+    GH_REPO: "o/r",
+    PR_NUMBER: "7",
+    RUN_URL: "URL",
+  };
+  try {
+    const entry = Bun.spawnSync(["bash", "-e", "-c", stepOf("publish", "Read the base's publish entry").run!], { env, stdout: "pipe", stderr: "pipe" });
+    if (entry.exitCode !== 0) throw new Error(`the entry check exited ${entry.exitCode}: ${entry.stderr.toString()}`);
+    const current = readFileSync(output, "utf8").match(/^current=(.*)$/m)?.[1] ?? "";
+    const steps = publishing({ jobFailed: false, outcomes: { "publish-token": "success", bun: "success" }, outputs: { "entry.current": current } });
+    let comment: string | undefined;
+    if (steps.includes("Block when the base cannot publish")) {
+      Bun.spawnSync(["bash", "-e", "-c", script("Block when the base cannot publish")], { env });
+      comment = readFileSync(path.join(temp, "blocked-comment.md"), "utf8");
+    }
+    return { current, steps, comment };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 describe("the review workflow", () => {
@@ -351,6 +413,31 @@ describe("the review workflow", () => {
     }
   });
 
+  test("a base whose publish.ts predates the three-job layout is told it carries an older fragua install", () => {
+    const entries = invokedEntries().map((entry) => `${REVIEW_DIR}/${entry}`);
+    expect(installedBaseCheck([...INSTALL, ...entries], OLD_PUBLISH)).toEqual({ exitCode: 1, reason: OLD_BASE_REASON });
+  });
+
+  test("the publish job reads a current publish.ts in the base as able to publish, and publishes", () => {
+    expect(runPublishJobOn(CURRENT_PUBLISH)).toEqual({ current: "true", steps: ["Publish the Outcome"], comment: undefined });
+  });
+
+  test("the publish job blocks on a base whose publish.ts predates the three-job layout, naming the older install", () => {
+    for (const outcomeReason of [undefined, OLD_BASE_REASON]) {
+      expect(runPublishJobOn(OLD_PUBLISH, outcomeReason)).toEqual({
+        current: "false",
+        steps: ["Block when the base cannot publish"],
+        comment: blockedComment(OLD_BASE_REASON, "URL"),
+      });
+    }
+  });
+
+  test("the publish job blocks on a base with no publish.ts, keeping the reason review gave", () => {
+    const reason = "the base branch `main` has no `.fragua/lock`; merge the fragua install into it first, then re-add `agent:review`";
+    expect(runPublishJobOn(undefined, reason)).toEqual({ current: "false", steps: ["Block when the base cannot publish"], comment: blockedComment(reason, "URL") });
+    expect(runPublishJobOn(undefined).comment).toBe(blockedComment(MISSING_PUBLISH_REASON, "URL"));
+  });
+
   test("one step publishes the Outcome, in the publish job, after its token", () => {
     const names = stepNames(job("publish"));
     expect(names.filter((name) => name === "Publish the Outcome")).toHaveLength(1);
@@ -375,24 +462,24 @@ describe("the review workflow", () => {
 
   test("a Review that stopped before Bun was set up blocks through the fallback instead of publishing", () => {
     for (const bun of ["skipped", "failure"]) {
-      expect(publishing({ jobFailed: true, outcomes: { "publish-token": "success", bun }, files: [PUBLISH_TS] })).toEqual(["Block when the base cannot publish"]);
+      expect(publishing({ jobFailed: true, outcomes: { "publish-token": "success", bun }, outputs: CURRENT })).toEqual(["Block when the base cannot publish"]);
     }
   });
 
   test("with Bun set up and publish.ts in the base, only the publish step runs", () => {
     for (const jobFailed of [false, true]) {
-      expect(publishing({ jobFailed, outcomes: { "publish-token": "success", bun: "success" }, files: [PUBLISH_TS] })).toEqual(["Publish the Outcome"]);
+      expect(publishing({ jobFailed, outcomes: { "publish-token": "success", bun: "success" }, outputs: CURRENT })).toEqual(["Publish the Outcome"]);
     }
   });
 
   test("with publish.ts missing from the base, only the fallback runs", () => {
     for (const bun of ["success", "skipped"]) {
-      expect(publishing({ jobFailed: true, outcomes: { "publish-token": "success", bun }, files: [] })).toEqual(["Block when the base cannot publish"]);
+      expect(publishing({ jobFailed: true, outcomes: { "publish-token": "success", bun }, outputs: { "entry.current": "false" } })).toEqual(["Block when the base cannot publish"]);
     }
   });
 
   test("without the publish token, neither publishing step runs", () => {
-    expect(publishing({ jobFailed: true, outcomes: { "publish-token": "failure", bun: "skipped" }, files: [PUBLISH_TS] })).toEqual([]);
+    expect(publishing({ jobFailed: true, outcomes: { "publish-token": "failure", bun: "skipped" }, outputs: CURRENT })).toEqual([]);
   });
 
   test("the agent step never holds the publish token", () => {
@@ -416,7 +503,7 @@ const stepOf = (id: string, name: string) => {
 
 const appSecretsIn = (id: string, source = text) => JSON.stringify(jobsOf(source)[id]).match(/FACTORY_APP_\w+/g) ?? [];
 
-function jobRuns(id: string, results: Record<string, string>): boolean {
+function jobRuns(id: string, results: Record<string, string>, context: Record<string, string> = {}): boolean {
   const expr = jobs[id]!.if!;
   const js = expr
     .replace(/\balways\(\)/g, "true")
@@ -424,11 +511,16 @@ function jobRuns(id: string, results: Record<string, string>): boolean {
       if (!(need in results)) throw new Error(`job "${id}" reads needs.${need}.result, which the test does not set`);
       return JSON.stringify(results[need]);
     })
-    .replace(/(?<![!=])==(?!=)/g, "===");
+    .replace(/\b(?:needs\.[\w-]+\.outputs\.[\w-]+|github\.[\w.]+)/g, (name: string) => {
+      if (!(name in context)) throw new Error(`job "${id}" reads ${name}, which the test does not set`);
+      return JSON.stringify(context[name]);
+    })
+    .replace(/(?<![!=])==(?!=)/g, "===")
+    .replace(/!=(?!=)/g, "!==");
   return new Function(`return (${js});`)() as boolean;
 }
 
-function recordHead(gh: string): string {
+function recordHead(gh: string, branch = "feat/x"): string {
   const root = mkdtempSync(path.join(tmpdir(), "record-head-"));
   mkdirSync(path.join(root, "bin"));
   writeFileSync(path.join(root, "bin", "gh"), `#!/usr/bin/env bash\necho "$*" >> "${root}/gh.log"\n${gh}\n`);
@@ -437,7 +529,7 @@ function recordHead(gh: string): string {
   writeFileSync(output, "");
   const body = stepOf("start", "Record the head sha").run!;
   const proc = Bun.spawnSync(["bash", "-e", "-c", body], {
-    env: { PATH: `${path.join(root, "bin")}:${process.env.PATH}`, GH_REPO: "o/r", BRANCH: "feat/x", GITHUB_OUTPUT: output },
+    env: { PATH: `${path.join(root, "bin")}:${process.env.PATH}`, GH_REPO: "o/r", BRANCH: branch, GITHUB_OUTPUT: output },
   });
   const result = { exitCode: proc.exitCode, output: readFileSync(output, "utf8"), calls: readFileSync(path.join(root, "gh.log"), "utf8") };
   rmSync(root, { recursive: true, force: true });
@@ -493,9 +585,32 @@ describe("a Review runs as three jobs", () => {
     expect(recordHead('echo "$(printf "x\\nINJECTED=1")"')).toEndWith("\nsha=\n");
   });
 
+  test("start resolves the head of a branch whose name holds #, %, ? or a space", () => {
+    const github = [
+      'path="$2"',
+      "case \"$path\" in *'#'* | *'?'* | *' '*) exit 1 ;; esac",
+      '[[ "$path" =~ %([^0-9A-Fa-f]|.[^0-9A-Fa-f]|.?$) ]] && exit 1',
+      '[ "$(printf \'%b\' "${path//%/\\\\x}")" = "repos/o/r/git/ref/heads/$BRANCH" ] || exit 1',
+      `echo ${SHA}`,
+    ].join("\n");
+    expect(recordHead(github)).toEndWith(`\nsha=${SHA}\n`);
+    for (const branch of ["fix/issue#12", "feat/50%-off", "what?/now", "my branch", "a/%41#b ?c"]) {
+      expect(recordHead(github, branch)).toEndWith(`\nsha=${SHA}\n`);
+    }
+  });
+
+  test("review does not run on a re-run of the Review, and publish still does", () => {
+    const context = (attempt: string, sha = SHA) => ({ "needs.start.outputs.head-sha": sha, "github.run_attempt": attempt });
+    expect(jobRuns("review", { start: "success" }, context("1"))).toBe(true);
+    for (const attempt of ["2", "3", "10"]) {
+      expect(jobRuns("review", { start: "success" }, context(attempt))).toBe(false);
+      expect(jobRuns("publish", { start: "success", review: "skipped" })).toBe(true);
+    }
+    expect(jobRuns("review", { start: "success" }, context("1", ""))).toBe(false);
+  });
+
   test("review needs start's head, checks out that sha and reviews it", () => {
     expect(jobs.review!.needs).toBe("start");
-    expect(jobs.review!.if).toBe("needs.start.outputs.head-sha != ''");
     expect(jobs.review!.env!.HEAD_SHA).toBe("${{ needs.start.outputs.head-sha }}");
     expect(stepOf("review", "Checkout the pull request").with).toMatchObject({ ref: "${{ needs.start.outputs.head-sha }}", path: "pr", "persist-credentials": false });
     expect(job("review")).not.toContain("github.event.pull_request.head.sha");

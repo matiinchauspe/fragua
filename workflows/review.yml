@@ -72,13 +72,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          sha=$(gh api "repos/$GH_REPO/git/ref/heads/$BRANCH" --jq .object.sha) || sha=""
+          # A branch name may hold `#`, `?` or `%`, which would cut or garble the URL.
+          ref=$(jq -rn --arg branch "$BRANCH" '$branch | split("/") | map(@uri) | join("/")')
+          sha=$(gh api "repos/$GH_REPO/git/ref/heads/$ref" --jq .object.sha) || sha=""
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || sha=""
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   review:
     needs: start
-    if: needs.start.outputs.head-sha != ''
+    # A re-run would spend the agent on a head and Outcome `publish` refuses to reuse.
+    if: needs.start.outputs.head-sha != '' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     # Must stay above the check wait, review.ts's two Crisol --timeouts and its
     # 20-minute walk over the agent's commits, so Crisol's ceiling fires first
@@ -129,6 +132,14 @@ jobs:
                 "the base branch $BASE_REF carries an older fragua install without $path"
             fi
           done
+          # The workflow comes from the PR but the task code from the base: a base publish.ts that
+          # does not read OUTCOME_DIR cannot find the Outcome this workflow hands it.
+          found="$BASE_DIR/.crisol/agent-workflows/review/publish.ts"
+          path=${found#"$BASE_DIR"/}
+          if ! grep -q OUTCOME_DIR "$found"; then
+            block "the base branch \`${BASE_REF}\` carries an older fragua install whose \`${path}\` predates the three-job Review; merge the fragua upgrade into it first, then re-add \`agent:review\`" \
+              "the base branch $BASE_REF carries an older fragua install whose $path predates the three-job Review"
+          fi
 
       - name: Checkout the pull request
         uses: actions/checkout@v4
@@ -221,6 +232,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       BRANCH: ${{ github.event.pull_request.head.ref }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
       HEAD_SHA: ${{ needs.start.outputs.head-sha }}
       RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
       BASE_DIR: ${{ github.workspace }}/base
@@ -267,8 +279,20 @@ jobs:
           name: outcome
           path: ${{ runner.temp }}/outcome
 
+      - name: Read the base's publish entry
+        # An old publish.ts would block with no reason.
+        id: entry
+        if: always()
+        run: |
+          set -uo pipefail
+          if grep -qs OUTCOME_DIR "$BASE_DIR/.crisol/agent-workflows/review/publish.ts"; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish the Outcome
-        if: always() && steps.publish-token.outcome == 'success' && steps.bun.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') != ''
+        if: always() && steps.publish-token.outcome == 'success' && steps.bun.outcome == 'success' && steps.entry.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
           PR_DIR: ${{ github.workspace }}/pr
@@ -276,13 +300,21 @@ jobs:
         run: bun "$BASE_DIR/.crisol/agent-workflows/review/publish.ts"
 
       - name: Block when the base cannot publish
-        if: always() && steps.publish-token.outcome == 'success' && (steps.bun.outcome != 'success' || hashFiles('base/.crisol/agent-workflows/review/publish.ts') == '')
+        if: always() && steps.publish-token.outcome == 'success' && (steps.bun.outcome != 'success' || steps.entry.outputs.current != 'true')
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
           OUTCOME_DIR: ${{ runner.temp }}/outcome
         run: |
           set -euo pipefail
           reason=$(jq -r '.reason // empty' "$OUTCOME_DIR/outcome.json" 2>/dev/null || true)
+          # A re-run or a skipped review leaves no Outcome to carry the base's reason.
+          found="$BASE_DIR/.crisol/agent-workflows/review/publish.ts"
+          path=${found#"$BASE_DIR"/}
+          if [ -z "$reason" ] && [ ! -e "$found" ]; then
+            reason="the base branch \`${BASE_REF}\` carries an older fragua install without \`${path}\`; merge the fragua upgrade into it first, then re-add \`agent:review\`"
+          elif [ -z "$reason" ] && ! grep -q OUTCOME_DIR "$found"; then
+            reason="the base branch \`${BASE_REF}\` carries an older fragua install whose \`${path}\` predates the three-job Review; merge the fragua upgrade into it first, then re-add \`agent:review\`"
+          fi
           [ -n "$reason" ] || reason="the run failed before giving a reason; see the log"
           printf 'The agent review stopped: %s\n\nRun: %s\n\nRe-add `agent:review` to retry.\n' "$reason" "$RUN_URL" > "$RUNNER_TEMP/blocked-comment.md"
           gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f 'labels[]=agent:blocked' --silent
