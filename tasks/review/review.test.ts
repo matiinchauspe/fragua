@@ -13,7 +13,7 @@ const FAKE_CRISOL = `#!/usr/bin/env bun
 import { appendFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log(process.env.FAKE_VERSION ?? "0.3.1");
+  console.log(process.env.FAKE_VERSION ?? "0.4.0");
   process.exit(0);
 }
 appendFileSync(process.env.FAKE_LOG, JSON.stringify(args) + "\\n");
@@ -172,6 +172,7 @@ describe("review", () => {
       expect(args.slice(0, 1)).toEqual(["run"]);
       expect(args.join(" ")).toContain("--adapter claude-code --model opus");
       expect(args).toContain("--no-container");
+      expect(args).toContain("--no-project-settings");
       expect(args).toContain("--json");
     }
     expect(first!.join(" ")).toContain(`--base ${env.HEAD_SHA} --max-iterations 2`);
@@ -216,6 +217,7 @@ describe("review", () => {
     plant({ verdict: "APPROVED", summary: "s", findings: [] });
     await run();
     expect(calls()[0]).not.toContain("--no-container");
+    expect(calls()[0]).toContain("--no-project-settings");
   });
 
   test("a blank input never reaches crisol run as a --context file", async () => {
@@ -460,18 +462,18 @@ describe("review.ts", () => {
 });
 
 describe("review, before Crisol starts in the PR checkout", () => {
-  test.each(["0.3.0", "not a version"])("a crisol reporting %s ends the Review with the version found and required, and runs nothing", async (version) => {
+  test.each(["0.3.1", "not a version"])("a crisol reporting %s ends the Review with the version found and required, and runs nothing", async (version) => {
     env.FAKE_VERSION = version;
 
     expect(await run()).toBe(1);
 
     expect(reason()).toContain(`\`${version}\``);
-    expect(reason()).toContain("0.3.1 or later");
+    expect(reason()).toContain("0.4.0 or later");
     expect(calls()).toEqual([]);
     noReview();
   });
 
-  test.each(["0.3.1", "v0.3.1", "0.10.0"])("a crisol reporting %s proceeds", async (version) => {
+  test.each(["0.4.0", "v0.4.0", "0.10.0"])("a crisol reporting %s proceeds", async (version) => {
     env.FAKE_VERSION = version;
     plant({ verdict: "APPROVED", summary: "s", findings: [] });
 

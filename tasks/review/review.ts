@@ -20,7 +20,7 @@ const EXTRACT_TIMEOUT_MINUTES = 5;
 const INSTALL = ["bun install --frozen-lockfile"];
 const GATE_TIMEOUT_MINUTES = 10;
 const WALK_BUDGET_MINUTES = 20;
-const MIN_CRISOL = "0.3.1";
+const MIN_CRISOL = "0.4.0";
 
 export const TEMPLATE_PATH = path.join(import.meta.dir, "prompt.md");
 
@@ -64,10 +64,11 @@ function required(env: ReviewOptions["env"], name: string): string {
 /**
  * The one place that names the agent and the model. On CI the runner is a disposable VM and the
  * agent holds no GitHub token, so the Run goes without a container; locally it keeps Docker.
+ * --no-project-settings keeps the PR's own .claude settings and .mcp.json from loading.
  */
 async function crisolRun(options: ReviewOptions, args: string[], timeoutMinutes: number): Promise<RunResult> {
   const hostMode = options.env.CI === "true" ? ["--no-container"] : [];
-  const argv = ["crisol", "run", ...args, "--json", "--adapter", AGENT, "--model", MODEL, "--timeout", String(timeoutMinutes), ...hostMode];
+  const argv = ["crisol", "run", ...args, "--json", "--adapter", AGENT, "--model", MODEL, "--timeout", String(timeoutMinutes), "--no-project-settings", ...hostMode];
   // Call only after requireSafeCrisol: cwd is the PR checkout.
   const proc = Bun.spawn(argv, { cwd: options.cwd, env: options.env, stdout: "pipe", stderr: "inherit" });
   const stdout = await new Response(proc.stdout).text();
@@ -100,7 +101,7 @@ function requireSafeCrisol(env: ReviewOptions["env"]): void {
   const at = version?.findIndex((n, i) => n !== min[i]) ?? -1;
   if (version === undefined || (at !== -1 && version[at]! < min[at]!)) {
     const reported = found === "" ? "nothing" : `\`${found.slice(0, 80)}\``;
-    throw new Error(`\`crisol --version\` reported ${reported}, and the Review needs Crisol ${MIN_CRISOL} or later, which loads no bunfig.toml or .env from the PR checkout`);
+    throw new Error(`\`crisol --version\` reported ${reported}, and the Review needs Crisol ${MIN_CRISOL} or later, which loads no bunfig.toml or .env from the PR checkout and accepts --no-project-settings`);
   }
 }
 
