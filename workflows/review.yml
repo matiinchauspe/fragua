@@ -19,23 +19,27 @@ concurrency:
   group: ${{ github.event.label.name == 'agent:review' && format('agent-mutate-pr-{0}', github.event.pull_request.number) || format('ignore-{0}', github.run_id) }}
   cancel-in-progress: false
 
+# Bun is pinned and never restored from the Actions cache: the review job runs the
+# PR's code, which can write this run's cache entries, and a planted Bun would run
+# in `publish` beside the App token.
+env:
+  SETUP_BUN_VERSION: "1.4.5"
+
+# Three jobs on three runners: one runner is one user and one memory, so the
+# App key must never sit on the runner that runs the PR's code.
 jobs:
-  review:
+  start:
     if: github.event.label.name == 'agent:review'
     runs-on: ubuntu-latest
-    # Must stay above the check wait, review.ts's two Crisol --timeouts and its
-    # 20-minute walk over the agent's commits, so Crisol's ceiling fires first
-    # and the `always()` steps below still run.
-    timeout-minutes: 80
+    timeout-minutes: 5
 
     env:
       GH_REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       BRANCH: ${{ github.event.pull_request.head.ref }}
-      BASE_REF: ${{ github.event.pull_request.base.ref }}
-      CHECK_NAME: @@CHECK_NAME@@
-      RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      BASE_DIR: ${{ github.workspace }}/base
+
+    outputs:
+      head-sha: ${{ steps.head.outputs.sha }}
 
     steps:
       - name: Mint the start token
@@ -59,6 +63,41 @@ jobs:
           gh api -X DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/agent%3Ablocked" --silent || true
           gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f 'labels[]=agent:in-progress' --silent
 
+      - name: Record the head sha
+        # The branch as it stands now, not the sha in the label event: a queued
+        # run would otherwise lease against a sha the branch already left. A
+        # deleted branch leaves it empty, and `publish` blocks on that.
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          # A branch name may hold `#`, `?` or `%`, which would cut or garble the URL.
+          ref=$(jq -rn --arg branch "$BRANCH" '$branch | split("/") | map(@uri) | join("/")')
+          sha=$(gh api "repos/$GH_REPO/git/ref/heads/$ref" --jq .object.sha) || sha=""
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || sha=""
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  review:
+    needs: start
+    # A re-run would spend the agent on a head and Outcome `publish` refuses to reuse.
+    if: needs.start.outputs.head-sha != '' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    # Must stay above the check wait, review.ts's two Crisol --timeouts and its
+    # 20-minute walk over the agent's commits, so Crisol's ceiling fires first
+    # and the `always()` steps below still run.
+    timeout-minutes: 80
+
+    env:
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      BRANCH: ${{ github.event.pull_request.head.ref }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      HEAD_SHA: ${{ needs.start.outputs.head-sha }}
+      CHECK_NAME: @@CHECK_NAME@@
+      BASE_DIR: ${{ github.workspace }}/base
+
+    steps:
       - name: Checkout the base
         # Task code and skill come from the base because a PR branched before `fragua install` or
         # an upgrade has none or an old copy. This is not a trust boundary.
@@ -93,29 +132,31 @@ jobs:
                 "the base branch $BASE_REF carries an older fragua install without $path"
             fi
           done
+          # The workflow comes from the PR but the task code from the base: a base publish.ts that
+          # does not read OUTCOME_DIR cannot find the Outcome this workflow hands it.
+          found="$BASE_DIR/.crisol/agent-workflows/review/publish.ts"
+          path=${found#"$BASE_DIR"/}
+          if ! grep -q OUTCOME_DIR "$found"; then
+            block "the base branch \`${BASE_REF}\` carries an older fragua install whose \`${path}\` predates the three-job Review; merge the fragua upgrade into it first, then re-add \`agent:review\`" \
+              "the base branch $BASE_REF carries an older fragua install whose $path predates the three-job Review"
+          fi
 
       - name: Checkout the pull request
-        # The branch as it stands now, not the sha in the label event: a queued
-        # run would otherwise lease against a sha the branch already left.
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.ref }}
+          ref: ${{ needs.start.outputs.head-sha }}
           path: pr
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Record the head sha
-        working-directory: pr
-        run: echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Set up Bun
         # No step starts a Bun entry in `pr`: Bun would load the PR's bunfig.toml and .env, and a
         # preload that needs node_modules or app env would crash the entry before it writes a reason.
         # review.ts does start Crisol in `pr`: the pinned build skips that autoload.
-        id: bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: ${{ env.SETUP_BUN_VERSION }}
+          no-cache: true
 
       - name: Refuse a red PR, wait for a pending one
         env:
@@ -168,9 +209,36 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Hand on the Outcome
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcome
+          path: |
+            ${{ runner.temp }}/outcome.json
+            ${{ runner.temp }}/fixes.bundle
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+
+  publish:
+    needs: [start, review]
+    # Runs whatever `review` did, so `agent:in-progress` always comes off.
+    if: always() && needs.start.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      BRANCH: ${{ github.event.pull_request.head.ref }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      HEAD_SHA: ${{ needs.start.outputs.head-sha }}
+      RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      BASE_DIR: ${{ github.workspace }}/base
+
+    steps:
       - name: Mint the publish token
-        # Minted after the agent step so the agent never has this token.
-        if: always() && steps.start-token.outcome == 'success'
         id: publish-token
         uses: actions/create-github-app-token@v2
         with:
@@ -179,22 +247,74 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
+      - name: Checkout the base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          path: base
+          persist-credentials: false
+
+      - name: Checkout the head
+        # Data only: nothing here runs from it. The bundle is verified against it and pushed from it.
+        if: needs.start.outputs.head-sha != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.start.outputs.head-sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Bun
+        id: bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.SETUP_BUN_VERSION }}
+          no-cache: true
+
+      - name: Take the Outcome
+        # Missing when `review` was skipped or died before its upload; publish.ts blocks on that.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: outcome
+          path: ${{ runner.temp }}/outcome
+
+      - name: Read the base's publish entry
+        # An old publish.ts would block with no reason.
+        id: entry
+        if: always()
+        run: |
+          set -uo pipefail
+          if grep -qs OUTCOME_DIR "$BASE_DIR/.crisol/agent-workflows/review/publish.ts"; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish the Outcome
-        if: always() && steps.publish-token.outcome == 'success' && steps.bun.outcome == 'success' && hashFiles('base/.crisol/agent-workflows/review/publish.ts') != ''
+        if: always() && steps.publish-token.outcome == 'success' && steps.bun.outcome == 'success' && steps.entry.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
           PR_DIR: ${{ github.workspace }}/pr
+          OUTCOME_DIR: ${{ runner.temp }}/outcome
         run: bun "$BASE_DIR/.crisol/agent-workflows/review/publish.ts"
 
       - name: Block when the base cannot publish
-        # A queued Review whose PR branch was deleted fails at the checkout, before Bun; this bash
-        # step is then the only one left to clear in-progress.
-        if: always() && steps.publish-token.outcome == 'success' && (steps.bun.outcome != 'success' || hashFiles('base/.crisol/agent-workflows/review/publish.ts') == '')
+        if: always() && steps.publish-token.outcome == 'success' && (steps.bun.outcome != 'success' || steps.entry.outputs.current != 'true')
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
+          OUTCOME_DIR: ${{ runner.temp }}/outcome
         run: |
           set -euo pipefail
-          reason=$(jq -r '.reason // empty' "$RUNNER_TEMP/outcome.json" 2>/dev/null || true)
+          reason=$(jq -r '.reason // empty' "$OUTCOME_DIR/outcome.json" 2>/dev/null || true)
+          # A re-run or a skipped review leaves no Outcome to carry the base's reason.
+          found="$BASE_DIR/.crisol/agent-workflows/review/publish.ts"
+          path=${found#"$BASE_DIR"/}
+          if [ -z "$reason" ] && [ ! -e "$found" ]; then
+            reason="the base branch \`${BASE_REF}\` carries an older fragua install without \`${path}\`; merge the fragua upgrade into it first, then re-add \`agent:review\`"
+          elif [ -z "$reason" ] && ! grep -q OUTCOME_DIR "$found"; then
+            reason="the base branch \`${BASE_REF}\` carries an older fragua install whose \`${path}\` predates the three-job Review; merge the fragua upgrade into it first, then re-add \`agent:review\`"
+          fi
           [ -n "$reason" ] || reason="the run failed before giving a reason; see the log"
           printf 'The agent review stopped: %s\n\nRun: %s\n\nRe-add `agent:review` to retry.\n' "$reason" "$RUN_URL" > "$RUNNER_TEMP/blocked-comment.md"
           gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f 'labels[]=agent:blocked' --silent

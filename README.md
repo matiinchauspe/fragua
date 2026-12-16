@@ -81,16 +81,27 @@ When `agent:review` is added, the workflow:
 
 The agent's step has no GitHub token in its environment, and nothing merges automatically.
 
-The agent starts without the checkout's own `.claude/settings*.json` and `.mcp.json`. Crisol hands
-the Claude token only to `claude`, but `review.ts` and `crisol` still carry it in their
-environment, and every step of the job runs as one user on one machine. So any code that runs
-during the Review can take the token from `/proc/<pid>/environ`, or rewrite the settings the next
-agent turn loads. That code includes an install script the pull request allows, a Gate, or the
-agent's own tools. It can also tamper with what the later steps run, or use the runner's `sudo` to
-read the job's memory, and either way reach the GitHub App's private key. That key outlives the job
-and can mint a push token for every repo the App is installed on. This is accepted only while the
-factory runs same-repo pull requests labelled by someone with triage rights. That label does not
-stop a poisoned dependency.
+A Review runs as three jobs, each on a runner of its own. `start` swaps the labels and records the
+branch's head, `review` runs the pull request's code and the agent, and `publish` pushes the fixes
+and posts the review. Only `start` and `publish` hold the GitHub App's key, and neither runs code
+from the pull request. `publish` reads what `review` hands it as untrusted: it takes the head from
+`start`, and refuses commits that fail `git bundle verify` or do not descend from that head. The
+`review` job can also write the run's artifacts and Actions cache entries, so `publish` restores
+nothing from them except the Outcome, which it reads as untrusted. Every re-run of a Review is
+refused, from Actions' "Re-run all jobs" or "Re-run failed jobs" alike: it would reuse the first
+attempt's head and Outcome, so `review` does not run again and `publish` blocks. To retry, re-add
+`agent:review`.
+
+What remains is inside the `review` job. The agent starts without the checkout's own
+`.claude/settings*.json` and `.mcp.json`. Crisol hands the Claude token only to `claude`, but
+`review.ts` and `crisol` still carry it in their environment, and every step of the job runs as one
+user on one machine. So any code that runs there can take the Claude token from
+`/proc/<pid>/environ`, or rewrite the settings the next agent turn loads. That code includes an
+install script the pull request allows, a Gate, or the agent's own tools. It can also choose the
+commits `publish` pushes, so the pull request can receive malicious commits; they land on its own
+branch, where a human sees them before merging. This is accepted only while the factory runs
+same-repo pull requests labelled by someone with triage rights. That label does not stop a poisoned
+dependency.
 
 The binary embeds the task code, the workflow template and the pinned Crisol version. The runner
 downloads that Crisol release and checks it against `checksums-linux.txt`. A repo moves to a new

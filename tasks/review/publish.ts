@@ -1,16 +1,19 @@
 #!/usr/bin/env bun
-import { blockedComment, descendsFrom, readOutcome, writeOutcome } from "./outcome";
+import { existsSync } from "node:fs";
+import { blockedComment, bundlePath, code, descendsFrom, readOutcome } from "./outcome";
+import { parseReviewRequest } from "./review-request";
 
 interface PublishEnv {
   repo: string;
   prNumber: string;
   branch: string;
   runUrl: string;
-  outDir: string;
+  outcomeDir: string;
   token: string;
   prDir: string;
   headSha?: string;
   remoteUrl?: string;
+  runAttempt?: string;
 }
 
 function required(name: string): string {
@@ -30,12 +33,13 @@ function readEnv(): PublishEnv {
     prNumber: required("PR_NUMBER"),
     branch: required("BRANCH"),
     runUrl: required("RUN_URL"),
-    outDir: required("RUNNER_TEMP"),
+    outcomeDir: required("OUTCOME_DIR"),
     token: required("GH_TOKEN"),
     prDir: required("PR_DIR"),
-    // Unset when the Review stopped before the head was recorded, and then there is no tip to push.
+    // From `start`, never from the Outcome: the job that wrote the Outcome ran the PR's code.
     headSha: optional("HEAD_SHA"),
     remoteUrl: optional("REMOTE_URL"),
+    runAttempt: optional("GITHUB_RUN_ATTEMPT"),
   };
 }
 
@@ -47,17 +51,27 @@ function gh(args: string[], input?: string): boolean {
 const labels = (env: PublishEnv) => `repos/${env.repo}/issues/${env.prNumber}/labels`;
 const addLabel = (env: PublishEnv, label: string) => gh(["api", "-X", "POST", labels(env), "-f", `labels[]=${label}`, "--silent"]);
 
-/** Resolves to the reason the push failed, or `undefined` when it pushed or had nothing to push. */
-function pushKept(env: PublishEnv, tip: string | undefined): string | undefined {
-  const { headSha } = env;
+const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
+// No hook in the head checkout may run while the token is in this process.
+const gitOk = (cwd: string, ...args: string[]) =>
+  Bun.spawnSync(["git", "-c", "core.hooksPath=/dev/null", ...args], { cwd, stdout: "ignore", stderr: "inherit" }).exitCode === 0;
+
+/** Resolves to the reason the push failed or was refused, or `undefined` when it pushed or had nothing to push. */
+function pushKept(env: PublishEnv, headSha: string, tip: unknown): string | undefined {
   if (tip === undefined) {
     console.log("The review kept no fix; nothing to push.");
     return undefined;
   }
-  if (headSha === undefined) throw new Error("HEAD_SHA is not set");
+  if (typeof tip !== "string" || !SHA.test(tip)) return "the Outcome names a kept tip that is not a commit sha; nothing was pushed";
   if (tip === headSha) {
     console.log("The review made no fix; nothing to push.");
     return undefined;
+  }
+  const bundle = bundlePath(env.outcomeDir);
+  if (!existsSync(bundle)) return `the Outcome keeps \`${tip}\` but carries no bundle of it; nothing was pushed`;
+  if (!gitOk(env.prDir, "bundle", "verify", bundle) || !gitOk(env.prDir, "bundle", "unbundle", bundle)) {
+    return `the Outcome's bundle fails \`git bundle verify\` against the head \`${headSha}\`; nothing was pushed`;
   }
   if (!descendsFrom(env.prDir, headSha, tip)) {
     return `the kept tip \`${tip}\` does not descend from the head \`${headSha}\` the review started from; nothing was pushed`;
@@ -88,22 +102,33 @@ function pushKept(env: PublishEnv, tip: string | undefined): string | undefined 
   return `the push failed: ${errors.split("\n").at(-1)}`;
 }
 
-/** Carries out the Outcome. It runs after the agent, because the token it holds is minted then. */
+/** Reads the Outcome as untrusted: the job that wrote it ran the PR's code. */
 export function publish(env: PublishEnv): number {
-  const outcome = readOutcome(env.outDir);
-  let blocked = outcome.reason !== undefined || outcome.request === undefined;
-  const block = (reason?: string) => {
+  const outcome = readOutcome(env.outcomeDir);
+  let reason = typeof outcome.reason === "string" ? outcome.reason : undefined;
+  let blocked = reason !== undefined || outcome.request === undefined;
+  const block = (why?: string) => {
     blocked = true;
-    if (reason !== undefined) writeOutcome(env.outDir, { reason });
+    if (why !== undefined) reason = why;
   };
 
   try {
-    // A Review that did not converge still leaves its green prefix, and it is pushed all the same.
-    const pushFailure = pushKept(env, outcome.tip);
-    if (pushFailure !== undefined) block(pushFailure);
+    if (env.runAttempt !== undefined && env.runAttempt !== "1") {
+      // The first attempt may have pushed, so the lease would fail and blame a human, or posted the review already.
+      block(`this is attempt ${env.runAttempt} of the run, and a re-run reuses the first attempt's head and Outcome; nothing was pushed and no review was posted`);
+    } else if (env.headSha === undefined) {
+      block(`the head of ${code(env.branch)} could not be read when the Review started, so nothing was reviewed`);
+    } else {
+      // A Review that did not converge still leaves its green prefix, and it is pushed all the same.
+      const pushFailure = pushKept(env, env.headSha, outcome.tip);
+      if (pushFailure !== undefined) block(pushFailure);
+    }
 
     if (!blocked && outcome.request !== undefined) {
-      if (!gh(["api", "-X", "POST", `repos/${env.repo}/pulls/${env.prNumber}/reviews`, "--input", "-", "--silent"], JSON.stringify(outcome.request))) {
+      const parsed = parseReviewRequest(outcome.request);
+      if ("reason" in parsed) {
+        block(parsed.reason);
+      } else if (!gh(["api", "-X", "POST", `repos/${env.repo}/pulls/${env.prNumber}/reviews`, "--input", "-", "--silent"], JSON.stringify(parsed.request))) {
         block("GitHub refused the review; the fixes, if any, are pushed");
       } else if (outcome.verdict === "ESCALATED" && !addLabel(env, "needs-a-human")) {
         block();
@@ -116,7 +141,7 @@ export function publish(env: PublishEnv): number {
 
   if (blocked) {
     addLabel(env, "agent:blocked");
-    gh(["api", "-X", "POST", `repos/${env.repo}/issues/${env.prNumber}/comments`, "-f", `body=${blockedComment(readOutcome(env.outDir).reason, env.runUrl)}`, "--silent"]);
+    gh(["api", "-X", "POST", `repos/${env.repo}/issues/${env.prNumber}/comments`, "-f", `body=${blockedComment(reason, env.runUrl)}`, "--silent"]);
   }
   // 404 when the label is already off; that is fine.
   gh(["api", "-X", "DELETE", `${labels(env)}/agent%3Ain-progress`, "--silent"]);

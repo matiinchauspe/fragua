@@ -8,7 +8,7 @@ import { createGateRunner, readGates } from "./gate-runner";
 import { deriveVerdict, EXTRACTION_REQUEST, parseExtraction } from "./findings";
 import { describeWalk, walkGreenPrefix } from "./green-prefix";
 import type { Commit } from "./green-prefix";
-import { clearOutcome, writeOutcome } from "./outcome";
+import { bundleKept, clearOutcome, readOutcome, writeOutcome } from "./outcome";
 import { buildReviewRequest, readYunqueSha, reviewBody } from "./review-request";
 import { fillTemplate } from "./template";
 
@@ -231,15 +231,29 @@ export async function review(options: ReviewOptions): Promise<number> {
   mkdirSync(options.outDir, { recursive: true });
   // A stale Outcome from an earlier call would read as this Review's.
   clearOutcome(options.outDir);
-  try {
-    await runReview(options);
-    return 0;
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
+  const fail = (error: unknown) => {
+    const reason = [readOutcome(options.outDir).reason, error instanceof Error ? error.message : String(error)].filter((part) => part !== undefined).join("\n\n");
     writeOutcome(options.outDir, { reason });
     console.error(`review: ${reason}`);
     return 1;
+  };
+  let code = 0;
+  try {
+    await runReview(options);
+  } catch (error) {
+    code = fail(error);
   }
+  // A blocked Review may still keep a green prefix; bundle it regardless.
+  const { tip } = readOutcome(options.outDir);
+  const headSha = options.env.HEAD_SHA;
+  if (tip !== undefined && headSha !== undefined && tip !== headSha) {
+    try {
+      bundleKept(options.cwd, headSha, tip, options.outDir);
+    } catch (error) {
+      code = fail(new Error(`the kept fixes could not be bundled for publish: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+  return code;
 }
 
 if (import.meta.main) {

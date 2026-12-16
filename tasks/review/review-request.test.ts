@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Finding } from "./findings";
-import { buildReviewRequest, readYunqueSha, reviewBody } from "./review-request";
+import { MAX_TEXT, buildReviewRequest, parseReviewRequest, readYunqueSha, reviewBody } from "./review-request";
 
 const SHA = "b609606a2373e5ff2b2334ba45a64a7405370c78";
 const stamp = { agent: "claude-code", model: "opus", yunqueSha: SHA };
@@ -56,6 +56,58 @@ describe("buildReviewRequest", () => {
       event: "COMMENT",
       body: "B",
       comments: [{ path: "src/a.ts", line: 7, side: "RIGHT", body: "**WARNING real** · confirmed\n\nOff by one." }],
+    });
+  });
+});
+
+describe("parseReviewRequest", () => {
+  const valid = () => buildReviewRequest({ commitId: "abc", body: "B", inline: [finding()] });
+
+  test("a valid request parses as it is", () => {
+    expect(parseReviewRequest(valid())).toEqual({ request: valid() });
+  });
+
+  test.each([["APPROVE"], ["REQUEST_CHANGES"], [undefined], [7]])("an event of %p is posted as COMMENT", (event) => {
+    expect(parseReviewRequest({ ...valid(), event })).toEqual({ request: valid() });
+  });
+
+  test("fields the review request does not define are dropped, on the request and on each comment", () => {
+    const [comment] = valid().comments;
+    const parsed = parseReviewRequest({ ...valid(), comments: [{ ...comment, start_line: 1, in_reply_to: 3 }], draft: true, approve: 1 });
+    expect(parsed).toEqual({ request: valid() });
+  });
+
+  test.each([
+    ["not an object", "COMMENT"],
+    ["an array", []],
+    ["null", null],
+    ["missing its commit", { body: "B", comments: [] }],
+    ["an empty commit", { commit_id: "", body: "B", comments: [] }],
+    ["a body that is not text", { commit_id: "abc", body: 3, comments: [] }],
+    ["comments that are not a list", { commit_id: "abc", body: "B", comments: {} }],
+    ["a comment that is not an object", { commit_id: "abc", body: "B", comments: ["x"] }],
+    ["a comment with no path", { commit_id: "abc", body: "B", comments: [{ line: 1, side: "RIGHT", body: "c" }] }],
+    ["a comment on line 0", { commit_id: "abc", body: "B", comments: [{ path: "a", line: 0, side: "RIGHT", body: "c" }] }],
+    ["a comment on a fractional line", { commit_id: "abc", body: "B", comments: [{ path: "a", line: 1.5, side: "RIGHT", body: "c" }] }],
+    ["a comment on the left side", { commit_id: "abc", body: "B", comments: [{ path: "a", line: 1, side: "LEFT", body: "c" }] }],
+    ["a comment with no body", { commit_id: "abc", body: "B", comments: [{ path: "a", line: 1, side: "RIGHT" }] }],
+  ])("a request that is %s does not parse", (_, raw) => {
+    const parsed = parseReviewRequest(raw);
+    expect("reason" in parsed && parsed.reason).toStartWith("the Outcome's review request is not a review request:");
+  });
+
+  test("a body at the bound parses; one over it does not", () => {
+    expect(parseReviewRequest({ ...valid(), body: "x".repeat(MAX_TEXT) })).toHaveProperty("request");
+    expect(parseReviewRequest({ ...valid(), body: "x".repeat(MAX_TEXT + 1) })).toEqual({
+      reason: `the review body is ${MAX_TEXT + 1} characters, over the ${MAX_TEXT} GitHub takes; no review was posted`,
+    });
+  });
+
+  test("a comment over the bound does not parse, and names which one", () => {
+    const [comment] = valid().comments;
+    const long = { ...comment!, body: "x".repeat(MAX_TEXT + 1) };
+    expect(parseReviewRequest({ ...valid(), comments: [comment, long] })).toEqual({
+      reason: `review comment 2 is ${MAX_TEXT + 1} characters, over the ${MAX_TEXT} GitHub takes; no review was posted`,
     });
   });
 });
