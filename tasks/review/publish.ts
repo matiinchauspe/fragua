@@ -13,6 +13,7 @@ interface PublishEnv {
   prDir: string;
   headSha?: string;
   remoteUrl?: string;
+  runAttempt?: string;
 }
 
 function required(name: string): string {
@@ -38,6 +39,7 @@ function readEnv(): PublishEnv {
     // From `start`, never from the Outcome: the job that wrote the Outcome ran the PR's code.
     headSha: optional("HEAD_SHA"),
     remoteUrl: optional("REMOTE_URL"),
+    runAttempt: optional("GITHUB_RUN_ATTEMPT"),
   };
 }
 
@@ -111,7 +113,10 @@ export function publish(env: PublishEnv): number {
   };
 
   try {
-    if (env.headSha === undefined) {
+    if (env.runAttempt !== undefined && env.runAttempt !== "1") {
+      // The first attempt may have pushed, so the lease would fail and blame a human, or posted the review already.
+      block(`this is attempt ${env.runAttempt} of the run, and a re-run reuses the first attempt's head and Outcome; nothing was pushed and no review was posted`);
+    } else if (env.headSha === undefined) {
       block(`the head of ${code(env.branch)} could not be read when the Review started, so nothing was reviewed`);
     } else {
       // A Review that did not converge still leaves its green prefix, and it is pushed all the same.

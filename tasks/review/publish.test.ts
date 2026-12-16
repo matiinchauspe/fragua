@@ -341,6 +341,29 @@ describe("publish.ts", () => {
     expect(posted().at(-1)).toBe(IN_PROGRESS);
   });
 
+  test("a re-run refuses: nothing is pushed, no review, blocked with a reason that says to re-add agent:review", () => {
+    handOn(verified());
+
+    expect(publish({ GITHUB_RUN_ATTEMPT: "2" }).exitCode).toBe(1);
+
+    expect(remoteTip()).toBe(head);
+    expect(reviews()).toHaveLength(0);
+    expect(reasonPosted()).toBe(
+      "this is attempt 2 of the run, and a re-run reuses the first attempt's head and Outcome; nothing was pushed and no review was posted",
+    );
+    expect(comment()).toEndWith("Re-add `agent:review` to retry.\n");
+    expect(posted()).toEqual([BLOCKED, expect.stringMatching(/^api -X POST repos\/o\/r\/issues\/7\/comments -f body=/), IN_PROGRESS]);
+  });
+
+  test("the first attempt publishes as usual", () => {
+    handOn(verified());
+
+    expect(publish({ GITHUB_RUN_ATTEMPT: "1" }).exitCode).toBe(0);
+
+    expect(remoteTip()).toBe(tip);
+    expect(reviews()).toHaveLength(1);
+  });
+
   test("a reason written by the installed-base check is the comment's", () => {
     writeFileSync(path.join(out, "outcome.json"), JSON.stringify({ reason: "the base branch `main` has no `.fragua/lock`; merge the fragua install into it first, then re-add `agent:review`" }));
 

@@ -19,6 +19,12 @@ concurrency:
   group: ${{ github.event.label.name == 'agent:review' && format('agent-mutate-pr-{0}', github.event.pull_request.number) || format('ignore-{0}', github.run_id) }}
   cancel-in-progress: false
 
+# Bun is pinned and never restored from the Actions cache: the review job runs the
+# PR's code, which can write this run's cache entries, and a planted Bun would run
+# in `publish` beside the App token.
+env:
+  SETUP_BUN_VERSION: "1.4.5"
+
 # Three jobs on three runners: one runner is one user and one memory, so the
 # App key must never sit on the runner that runs the PR's code.
 jobs:
@@ -138,7 +144,8 @@ jobs:
         # review.ts does start Crisol in `pr`: the pinned build skips that autoload.
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: ${{ env.SETUP_BUN_VERSION }}
+          no-cache: true
 
       - name: Refuse a red PR, wait for a pending one
         env:
@@ -249,7 +256,8 @@ jobs:
         id: bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: ${{ env.SETUP_BUN_VERSION }}
+          no-cache: true
 
       - name: Take the Outcome
         # Missing when `review` was skipped or died before its upload; publish.ts blocks on that.

@@ -85,7 +85,10 @@ A Review runs as three jobs, each on a runner of its own. `start` swaps the labe
 branch's head, `review` runs the pull request's code and the agent, and `publish` pushes the fixes
 and posts the review. Only `start` and `publish` hold the GitHub App's key, and neither runs code
 from the pull request. `publish` reads what `review` hands it as untrusted: it takes the head from
-`start`, and refuses commits that fail `git bundle verify` or do not descend from that head.
+`start`, and refuses commits that fail `git bundle verify` or do not descend from that head. The
+`review` job can also write the run's artifacts and Actions cache entries, so `publish` restores
+nothing from them except the Outcome, which it reads as untrusted. A re-run of `publish` is refused:
+it would reuse the first attempt's head and Outcome.
 
 What remains is inside the `review` job. The agent starts without the checkout's own
 `.claude/settings*.json` and `.mcp.json`. Crisol hands the Claude token only to `claude`, but

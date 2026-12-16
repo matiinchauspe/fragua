@@ -543,3 +543,67 @@ describe("a Review runs as three jobs", () => {
     expect(stepOf("publish", "Publish the Outcome").if).toStartWith("always() && ");
   });
 });
+
+// Allowed by name only, so an action nobody has checked fails closed.
+const CACHE_FREE_ACTIONS = ["actions/create-github-app-token", "actions/checkout", "actions/download-artifact"];
+const isSetupBun = (step: JobStep) => step.uses?.split("@")[0] === "oven-sh/setup-bun";
+const noCache = (step: JobStep) => step.with?.["no-cache"] === true || step.with?.["no-cache"] === "true";
+
+function cacheBackedSteps(source = text): string[] {
+  const found: string[] = [];
+  for (const id of ["start", "publish"]) {
+    for (const step of jobsOf(source)[id]!.steps) {
+      if (step.uses === undefined) continue;
+      if (CACHE_FREE_ACTIONS.includes(step.uses.split("@")[0]!)) continue;
+      if (isSetupBun(step) && noCache(step)) continue;
+      found.push(`${id}: ${step.name ?? step.uses}`);
+    }
+  }
+  return found;
+}
+
+function bunVersion(step: JobStep, source = text): string {
+  const version = String(step.with?.["bun-version"]);
+  const fromEnv = version.match(/^\$\{\{\s*env\.(\w+)\s*\}\}$/);
+  if (fromEnv === null) return version;
+  return String((parseWorkflow(source) as { env?: Record<string, unknown> }).env?.[fromEnv[1]!]);
+}
+
+const plantedIn = (id: "start" | "publish", lines: string[]) => {
+  const anchor = id === "start" ? "      - name: Start\n" : "      - name: Take the Outcome\n";
+  return edited(anchor, [...lines, ""].join("\n") + anchor);
+};
+
+describe("publish runs no tool the review job could have planted", () => {
+  test("every setup-bun step sits in review or publish, skips the cache and pins a released version", () => {
+    const setups = Object.entries(jobs).flatMap(([id, j]) => j.steps.filter(isSetupBun).map((step) => ({ id, step })));
+    expect(setups.map(({ id }) => id)).toEqual(["review", "publish"]);
+    for (const { step } of setups) {
+      expect(noCache(step)).toBe(true);
+      expect(bunVersion(step)).toMatch(/^\d+\.\d+\.\d+$/);
+    }
+  });
+
+  test("no step in start or publish restores from the Actions cache", () => {
+    expect(cacheBackedSteps()).toEqual([]);
+  });
+
+  test("a cache-backed step planted in start or publish breaks that invariant", () => {
+    const fixtures = [
+      plantedIn("start", ["      - uses: actions/cache@v4", "        with: { path: ~/.bun, key: bun }"]),
+      plantedIn("publish", ["      - name: Restore", "        uses: actions/cache/restore@v4", "        with: { path: ~/.bun, key: bun }"]),
+      plantedIn("start", ["      - uses: actions/setup-go@v5", "        with: { go-version: '1.24' }"]),
+      plantedIn("publish", ["      - uses: actions/setup-node@v4", "        with: { cache: npm }"]),
+      plantedIn("publish", ["      - uses: ./pr/.github/actions/setup"]),
+    ];
+    for (const fixture of fixtures) expect(cacheBackedSteps(fixture)).not.toEqual([]);
+  });
+
+  test("a setup-bun in publish that leaves the cache on breaks that invariant", () => {
+    const publishBun = /(id: bun\n[\s\S]*?)\n {10}no-cache: true/;
+    for (const fixture of [text.replace(publishBun, "$1"), text.replace(publishBun, "$1\n          no-cache: false")]) {
+      expect(fixture).not.toBe(text);
+      expect(cacheBackedSteps(fixture)).toEqual(["publish: Set up Bun"]);
+    }
+  });
+});
