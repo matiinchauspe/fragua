@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { existsSync } from "node:fs";
 import { blockedComment, bundlePath, code, descendsFrom, readOutcome } from "./outcome";
+import { parseReviewRequest } from "./review-request";
 
 interface PublishEnv {
   repo: string;
@@ -119,7 +120,10 @@ export function publish(env: PublishEnv): number {
     }
 
     if (!blocked && outcome.request !== undefined) {
-      if (!gh(["api", "-X", "POST", `repos/${env.repo}/pulls/${env.prNumber}/reviews`, "--input", "-", "--silent"], JSON.stringify(outcome.request))) {
+      const parsed = parseReviewRequest(outcome.request);
+      if ("reason" in parsed) {
+        block(parsed.reason);
+      } else if (!gh(["api", "-X", "POST", `repos/${env.repo}/pulls/${env.prNumber}/reviews`, "--input", "-", "--silent"], JSON.stringify(parsed.request))) {
         block("GitHub refused the review; the fixes, if any, are pushed");
       } else if (outcome.verdict === "ESCALATED" && !addLabel(env, "needs-a-human")) {
         block();

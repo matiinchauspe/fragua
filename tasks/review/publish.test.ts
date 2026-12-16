@@ -138,6 +138,36 @@ describe("publish.ts", () => {
     expect(posted()).toEqual(["api -X POST repos/o/r/pulls/7/reviews --input - --silent", IN_PROGRESS]);
   });
 
+  test("a request that asks to APPROVE is posted as a COMMENT, with fields it does not define dropped", () => {
+    handOn(verified({ request: { ...request, event: "APPROVE", draft: false } as unknown as Outcome["request"] }));
+
+    expect(publish().exitCode).toBe(0);
+
+    expect(JSON.parse(reviews()[0]!.stdin)).toEqual(request);
+  });
+
+  test("a body over the bound blocks with its reason and posts no review; the fixes stay pushed", () => {
+    handOn(verified({ request: { ...request, body: "x".repeat(70_000) } }));
+
+    expect(publish().exitCode).toBe(1);
+
+    expect(remoteTip()).toBe(tip);
+    expect(reviews()).toHaveLength(0);
+    expect(reasonPosted()).toBe("the review body is 70000 characters, over the 65536 GitHub takes; no review was posted");
+    expect(posted()).toContain(BLOCKED);
+    expect(posted().at(-1)).toBe(IN_PROGRESS);
+  });
+
+  test("a request that is not a review request blocks with its reason and posts no review", () => {
+    handOn(verified({ request: "APPROVE" as unknown as Outcome["request"] }));
+
+    expect(publish().exitCode).toBe(1);
+
+    expect(reviews()).toHaveLength(0);
+    expect(reasonPosted()).toStartWith("the Outcome's review request is not a review request:");
+    expect(posted()).toContain(BLOCKED);
+  });
+
   test("ESCALATED adds needs-a-human after the review", () => {
     handOn(verified({ verdict: "ESCALATED" }));
 
