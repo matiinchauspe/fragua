@@ -76,8 +76,14 @@ That writes:
   if you have a `~/.cursor`;
 - a lock of what it installed, in `~/.yun/.fragua/lock`, or under `$YUN_HOME` if you set it.
 
-It stops, with nothing changed, if a skill folder it would write is already there. To change
-version, uninstall first.
+It stops, with nothing changed, if a skill folder it would write is already there and `fragua` did
+not install it.
+
+To change version, newer or older, run `fragua install` again. It replaces the installed skills, any
+edit you made to them included, deletes those the new version no longer ships, and rewrites only its
+own block of `CLAUDE.md`. On the version you already have, it restores a skill you deleted.
+
+To take Yunque off your machine:
 
 ```bash
 ./fragua uninstall
