@@ -13,11 +13,13 @@ import (
 const defaultYunqueSource = "https://github.com/matiinchauspe/yunque.git"
 
 const usage = `usage:
-  fragua install --version <version-or-sha> [--yunque <url-or-path>]
+  fragua install [--version <version-or-sha>] [--yunque <url-or-path>]
   fragua install --repo <path> --version <yunque-sha> [--check-name <check-run-name>] [--yunque <url-or-path>]
   fragua uninstall
 
 install puts Yunque's skills in ~/.claude/skills and its usage rules in ~/.claude/CLAUDE.md, and in Cursor's rules when ~/.cursor exists; uninstall takes them off again. install --repo puts the factory into a repo instead.
+
+With no --version, install picks the latest published one.
 
 --check-name is the check run name as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the "Workflow / job" name GitHub's checks list shows`
 
@@ -50,17 +52,20 @@ func runInstall(args []string, version string, in io.Reader, out, errOut io.Writ
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	repo := fs.String("repo", "", "target repo to install the factory into; without it, Yunque is installed on this machine")
-	yunqueVersion := fs.String("version", "", "Yunque version (vX.Y.Z) or commit sha to install; with --repo, a commit sha")
+	yunqueVersion := fs.String("version", "", "Yunque version (vX.Y.Z) or commit sha to install, the latest published version when missing; with --repo, a commit sha, required")
 	check := fs.String("check-name", "", "check run name of the repo's required PR check, as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the \"Workflow / job\" name GitHub's checks list shows; asked for when missing")
 	source := fs.String("yunque", defaultYunqueSource, "where the Yunque repo is cloned from")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *yunqueVersion == "" {
-		return fmt.Errorf("--version is required\n%s", usage)
-	}
 	given := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	// An unset variable in a script must not turn into another install.
+	for _, name := range []string{"repo", "version"} {
+		if given[name] && fs.Lookup(name).Value.String() == "" {
+			return fmt.Errorf("--%s is empty\n%s", name, usage)
+		}
+	}
 	if !given["repo"] {
 		if given["check-name"] {
 			return fmt.Errorf("--check-name needs --repo\n%s", usage)
@@ -75,10 +80,8 @@ func runInstall(args []string, version string, in io.Reader, out, errOut io.Writ
 			Out:           out,
 		})
 	}
-	// An unset variable in a script must not turn a repo install into one on
-	// this machine.
-	if *repo == "" {
-		return fmt.Errorf("--repo is empty\n%s", usage)
+	if !given["version"] {
+		return fmt.Errorf("--version is required with --repo\n%s", usage)
 	}
 	return install.Run(install.Options{
 		Repo:          *repo,

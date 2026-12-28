@@ -11,7 +11,7 @@ func TestInvalidCommandLinesAreRefused(t *testing.T) {
 	cases := map[string][]string{
 		"no command":                     {},
 		"unknown command":                {"frobnicate"},
-		"no --version":                   {"install"},
+		"empty --version":                {"install", "--version", ""},
 		"no --version with --repo":       {"install", "--repo", "."},
 		"empty --repo":                   {"install", "--repo", "", "--version", "abc1234"},
 		"--check-name without --repo":    {"install", "--version", "abc1234", "--check-name", "build"},

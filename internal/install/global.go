@@ -1,6 +1,7 @@
 package install
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -89,11 +91,7 @@ func readLock(path string) (*globalLock, error) {
 }
 
 func Global(o GlobalOptions) error {
-	rev, label := o.YunqueVersion, "commit "+o.YunqueVersion
-	isTag := versionPattern.MatchString(o.YunqueVersion)
-	if isTag {
-		rev, label = "refs/tags/"+o.YunqueVersion, "version "+o.YunqueVersion
-	} else if !shaPattern.MatchString(o.YunqueVersion) {
+	if o.YunqueVersion != "" && !versionPattern.MatchString(o.YunqueVersion) && !shaPattern.MatchString(o.YunqueVersion) {
 		return fmt.Errorf("--version %q is neither a Yunque version (vX.Y.Z) nor a commit sha", o.YunqueVersion)
 	}
 	m, err := thisMachine()
@@ -120,6 +118,16 @@ func Global(o GlobalOptions) error {
 	_, err = os.Stat(m.cursor)
 	hasCursor := err == nil
 
+	if o.YunqueVersion == "" {
+		if o.YunqueVersion, err = latestVersion(o.YunqueSource); err != nil {
+			return err
+		}
+	}
+	rev, label := o.YunqueVersion, "commit "+o.YunqueVersion
+	isTag := versionPattern.MatchString(o.YunqueVersion)
+	if isTag {
+		rev, label = "refs/tags/"+o.YunqueVersion, "version "+o.YunqueVersion
+	}
 	yunque, sha, cleanup, err := fetchYunque(o.YunqueSource, rev, label)
 	if err != nil {
 		return err
@@ -221,6 +229,35 @@ func Global(o GlobalOptions) error {
 		_, _ = fmt.Fprintf(o.Out, "usage rules in %s\n", m.cursorRule)
 	}
 	return nil
+}
+
+func latestVersion(source string) (string, error) {
+	out, err := exec.Command("git", "ls-remote", "--tags", "--refs", source).Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			err = errors.New(strings.TrimSpace(string(exit.Stderr)))
+		}
+		return "", fmt.Errorf("cannot read the versions of the Yunque at %s: %w; nothing was changed", source, err)
+	}
+	var versions []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if _, tag, _ := strings.Cut(line, "\trefs/tags/"); versionPattern.MatchString(tag) {
+			versions = append(versions, tag)
+		}
+	}
+	if len(versions) == 0 {
+		return "", fmt.Errorf("the Yunque at %s has no published version (a vX.Y.Z tag); give a commit sha with --version; nothing was changed", source)
+	}
+	return slices.MaxFunc(versions, compareVersions), nil
+}
+
+func compareVersions(a, b string) int {
+	as, bs := versionPattern.FindStringSubmatch(a)[1:], versionPattern.FindStringSubmatch(b)[1:]
+	return slices.CompareFunc(as, bs, func(x, y string) int {
+		// versionPattern allows no leading zero, so the longer number is the higher one.
+		return cmp.Or(cmp.Compare(len(x), len(y)), strings.Compare(x, y))
+	})
 }
 
 func Uninstall(out io.Writer) error {

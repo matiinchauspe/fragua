@@ -159,6 +159,78 @@ func TestGlobalInstallPutsTheSkillsInTheAgentConfigAndRecordsThem(t *testing.T) 
 	}
 }
 
+func TestWithNoVersionTheHighestPublishedOneIsInstalled(t *testing.T) {
+	cases := map[string]struct {
+		tags []string
+		want string
+	}{
+		"by number, not by text":       {[]string{"v0.10.0", "v0.9.0"}, "v0.10.0"},
+		"the last number counts":       {[]string{"v0.1.9", "v0.1.10", "v0.1.2"}, "v0.1.10"},
+		"the first number weighs most": {[]string{"v1.0.0", "v0.99.99"}, "v1.0.0"},
+		"tags of another shape are ignored": {
+			[]string{"v0.2.0", "v0.3.0-rc.1", "v0.3", "0.3.0", "v0.03.0", "nightly/v0.3.0", "v0.3.0.1", "latest"},
+			"v0.2.0",
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			yunque, _ := yunqueRepo(t)
+			shas := map[string]string{}
+			for _, tag := range c.tags {
+				install.Git(t, yunque, "commit", "-q", "--allow-empty", "-m", tag)
+				install.Git(t, yunque, "tag", "-a", "-m", tag, tag)
+				shas[tag] = install.Git(t, yunque, "rev-parse", "HEAD")
+			}
+			install.Git(t, yunque, "commit", "-q", "--allow-empty", "-m", "not published yet")
+
+			m := newMachine(t)
+			out, err := m.run(t, "install", "--yunque", yunque)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out, c.want+" ") || !strings.Contains(out, shas[c.want]) {
+				t.Errorf("output %q should name %s and %s", out, c.want, shas[c.want])
+			}
+			var lock struct{ Version, Sha string }
+			if err := json.Unmarshal([]byte(install.Read(t, m.lock())), &lock); err != nil {
+				t.Fatal(err)
+			}
+			if lock.Version != c.want || lock.Sha != shas[c.want] {
+				t.Errorf("lock records %s at %s, want %s at %s", lock.Version, lock.Sha, c.want, shas[c.want])
+			}
+		})
+	}
+}
+
+func TestWithNoVersionToFindItSaysWhyAndWritesNothing(t *testing.T) {
+	unpublished, _ := yunqueRepo(t)
+	install.Git(t, unpublished, "tag", "-d", "v0.1.0")
+	install.Git(t, unpublished, "tag", "v0.1.0-rc.1")
+	missing := filepath.Join(t.TempDir(), "yunque")
+	for name, c := range map[string]struct {
+		yunque string
+		want   []string
+	}{
+		"none published":           {unpublished, []string{"no published version", "--version"}},
+		"a Yunque it cannot reach": {missing, []string{"cannot read the versions", "does not"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newMachine(t)
+			before := m.snapshot(t)
+			_, err := m.run(t, "install", "--yunque", c.yunque)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			for _, want := range append(c.want, c.yunque, "nothing was changed") {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q should mention %q", err, want)
+				}
+			}
+			assertSame(t, before, m.snapshot(t))
+		})
+	}
+}
+
 func TestLockGoesToDotYunWhenYunHomeIsUnset(t *testing.T) {
 	yunque, _ := yunqueRepo(t)
 	m := newMachine(t)
