@@ -1,4 +1,3 @@
-// Package cli parses the fragua command line and hands it to the installer.
 package cli
 
 import (
@@ -13,35 +12,78 @@ import (
 
 const defaultYunqueSource = "https://github.com/matiinchauspe/yunque.git"
 
-const usage = `usage: fragua install --repo <path> --version <yunque-sha> [--check-name <check-run-name>] [--yunque <url-or-path>]
+const usage = `usage:
+  fragua install --version <version-or-sha> [--yunque <url-or-path>]
+  fragua install --repo <path> --version <yunque-sha> [--check-name <check-run-name>] [--yunque <url-or-path>]
+  fragua uninstall
+
+install puts Yunque's skills in ~/.claude/skills, and uninstall takes them off again. install --repo puts the factory into a repo instead.
 
 --check-name is the check run name as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the "Workflow / job" name GitHub's checks list shows`
 
 func Run(args []string, version string, in io.Reader, out, errOut io.Writer) error {
-	if len(args) == 0 || args[0] != "install" {
+	if len(args) == 0 {
 		return errors.New(usage)
 	}
-	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	switch args[0] {
+	case "install":
+		return runInstall(args[1:], version, in, out, errOut)
+	case "uninstall":
+		return runUninstall(args[1:], out, errOut)
+	}
+	return errors.New(usage)
+}
+
+func runUninstall(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	repo := fs.String("repo", "", "target repo to install the factory into")
-	sha := fs.String("version", "", "Yunque sha the skills are vendored from")
-	check := fs.String("check-name", "", "check run name of the repo's required PR check, as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the \"Workflow / job\" name GitHub's checks list shows; asked for when missing")
-	source := fs.String("yunque", defaultYunqueSource, "where the Yunque repo is cloned from")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	// Only --repo exists today: the global install is a separate effort, and
-	// guessing at it here would write into ~/.claude without a design for it.
-	if *repo == "" {
-		return fmt.Errorf("--repo is required: the global install is not built yet\n%s", usage)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q\n%s", fs.Arg(0), usage)
 	}
-	if *sha == "" {
+	return install.Uninstall(out)
+}
+
+func runInstall(args []string, version string, in io.Reader, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	repo := fs.String("repo", "", "target repo to install the factory into; without it, the skills are installed on this machine")
+	yunqueVersion := fs.String("version", "", "Yunque version (vX.Y.Z) or commit sha to install; with --repo, a commit sha")
+	check := fs.String("check-name", "", "check run name of the repo's required PR check, as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the \"Workflow / job\" name GitHub's checks list shows; asked for when missing")
+	source := fs.String("yunque", defaultYunqueSource, "where the Yunque repo is cloned from")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *yunqueVersion == "" {
 		return fmt.Errorf("--version is required\n%s", usage)
+	}
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if !given["repo"] {
+		if given["check-name"] {
+			return fmt.Errorf("--check-name needs --repo\n%s", usage)
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("unexpected argument %q\n%s", fs.Arg(0), usage)
+		}
+		return install.Global(install.GlobalOptions{
+			YunqueSource:  *source,
+			YunqueVersion: *yunqueVersion,
+			FraguaVersion: version,
+			Out:           out,
+		})
+	}
+	// An unset variable in a script must not turn a repo install into one on
+	// this machine.
+	if *repo == "" {
+		return fmt.Errorf("--repo is empty\n%s", usage)
 	}
 	return install.Run(install.Options{
 		Repo:          *repo,
 		YunqueSource:  *source,
-		YunqueVersion: *sha,
+		YunqueVersion: *yunqueVersion,
 		CheckName:     *check,
 		FraguaVersion: version,
 		CrisolVersion: fragua.CrisolVersion,

@@ -1,0 +1,311 @@
+package install
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+const skillPrefix = "yun-"
+
+// yun-sync-repo only serves the workspace mode that a global install replaces.
+var excludedSkills = []string{"yun-sync-repo"}
+
+var versionPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+
+type GlobalOptions struct {
+	YunqueSource  string
+	YunqueVersion string
+	FraguaVersion string
+	Out           io.Writer
+}
+
+type machine struct{ claude, skills, yunHome, lock string }
+
+func thisMachine() (machine, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return machine{}, err
+	}
+	yunHome := os.Getenv("YUN_HOME")
+	if yunHome == "" {
+		yunHome = filepath.Join(home, ".yun")
+	}
+	// The lock records folders by path, and a later run may start elsewhere.
+	if yunHome, err = filepath.Abs(yunHome); err != nil {
+		return machine{}, err
+	}
+	claude := filepath.Join(home, ".claude")
+	return machine{
+		claude:  claude,
+		skills:  filepath.Join(claude, "skills"),
+		yunHome: yunHome,
+		lock:    filepath.Join(yunHome, ".fragua", "lock"),
+	}, nil
+}
+
+type globalLock struct {
+	Version     string                       `json:"version"`
+	Sha         string                       `json:"sha"`
+	Fragua      string                       `json:"fragua"`
+	Skills      map[string]map[string]string `json:"skills"`
+	CreatedDirs []string                     `json:"createdDirs"`
+}
+
+func readLock(path string) (*globalLock, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var lock globalLock
+	if err := json.Unmarshal(data, &lock); err != nil {
+		return nil, fmt.Errorf("%s is not a lock fragua can read, so nothing was changed: %w", path, err)
+	}
+	// Uninstalling deletes these names, so one that is a path would reach
+	// outside the skills folder.
+	for name := range lock.Skills {
+		if name != filepath.Base(name) || (name != sharedSkills && !strings.HasPrefix(name, skillPrefix)) {
+			return nil, fmt.Errorf("%s names %q, which is not a Yunque skill, so nothing was changed", path, name)
+		}
+	}
+	return &lock, nil
+}
+
+func Global(o GlobalOptions) error {
+	rev, label := o.YunqueVersion, "commit "+o.YunqueVersion
+	isTag := versionPattern.MatchString(o.YunqueVersion)
+	if isTag {
+		rev, label = "refs/tags/"+o.YunqueVersion, "version "+o.YunqueVersion
+	} else if !shaPattern.MatchString(o.YunqueVersion) {
+		return fmt.Errorf("--version %q is neither a Yunque version (vX.Y.Z) nor a commit sha", o.YunqueVersion)
+	}
+	m, err := thisMachine()
+	if err != nil {
+		return err
+	}
+	if err := m.checkConfigDirs(); err != nil {
+		return err
+	}
+	installed, err := readLock(m.lock)
+	if err != nil {
+		return err
+	}
+	if installed != nil {
+		return fmt.Errorf("yunque %s is already installed, by the lock under YUN_HOME %s; run `fragua uninstall` first; nothing was changed", installed.Version, m.yunHome)
+	}
+
+	yunque, sha, cleanup, err := fetchYunque(o.YunqueSource, rev, label)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	version := sha[:7]
+	if isTag {
+		version = o.YunqueVersion
+	}
+	names, err := globalSkills(yunque)
+	if err != nil {
+		return fmt.Errorf("yunque@%s: %w", sha, err)
+	}
+	if err := m.checkForeign(names); err != nil {
+		return err
+	}
+
+	skillStage, err := newStage(m.claude)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(skillStage) }()
+	lockStage, err := newStage(m.yunHome)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(lockStage) }()
+
+	lock := globalLock{
+		Version:     version,
+		Sha:         sha,
+		Fragua:      o.FraguaVersion,
+		Skills:      map[string]map[string]string{},
+		CreatedDirs: append(missingDirs(m.skills), missingDirs(filepath.Dir(m.lock))...),
+	}
+	var entries []entry
+	for _, name := range names {
+		src := filepath.Join(skillStage, name)
+		if err := copyDisk(filepath.Join(yunque, "skills", name), src); err != nil {
+			return err
+		}
+		if lock.Skills[name], err = hashFiles(src); err != nil {
+			return err
+		}
+		entries = append(entries, entry{src, filepath.Join(m.skills, name), skillStage})
+	}
+	data, err := json.MarshalIndent(lock, "", "  ")
+	if err != nil {
+		return err
+	}
+	lockSrc := filepath.Join(lockStage, "lock")
+	if err := writeFile(lockSrc, append(data, '\n'), 0o644); err != nil {
+		return err
+	}
+	entries = append(entries, entry{lockSrc, m.lock, lockStage})
+
+	if err := commit(entries); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(o.Out, "installed Yunque %s (%s) into %s\n", version, sha, m.skills)
+	return nil
+}
+
+func Uninstall(out io.Writer) error {
+	m, err := thisMachine()
+	if err != nil {
+		return err
+	}
+	lock, err := readLock(m.lock)
+	if err != nil {
+		return err
+	}
+	if lock == nil {
+		_, _ = fmt.Fprintf(out, "nothing is installed: no lock under YUN_HOME %s\n", m.yunHome)
+		return nil
+	}
+	if err := m.checkConfigDirs(); err != nil {
+		return err
+	}
+
+	skillStage, err := newStage(m.claude)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(skillStage) }()
+	lockStage, err := newStage(m.yunHome)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(lockStage) }()
+
+	var entries []entry
+	var removed []string
+	for name := range lock.Skills {
+		dst := filepath.Join(m.skills, name)
+		if _, err := os.Lstat(dst); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		entries = append(entries, entry{dst: dst, stage: skillStage})
+		removed = append(removed, dst)
+	}
+	slices.Sort(removed)
+	entries = append(entries, entry{dst: m.lock, stage: lockStage})
+	removed = append(removed, m.lock)
+	if err := commit(entries); err != nil {
+		return err
+	}
+
+	// The stages can sit inside folders the install created, which only go once
+	// they are empty.
+	err = errors.Join(os.RemoveAll(skillStage), os.RemoveAll(lockStage))
+	dirs, dirsErr := removeEmpty(lock.CreatedDirs)
+	_, _ = fmt.Fprintf(out, "removed Yunque %s:\n", lock.Version)
+	for _, p := range append(removed, dirs...) {
+		_, _ = fmt.Fprintf(out, "  %s\n", p)
+	}
+	return errors.Join(err, dirsErr)
+}
+
+func (m machine) checkConfigDirs() error {
+	for _, dir := range []string{m.claude, m.skills} {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s is a symlink; fragua would write and delete through it, so replace it with a real directory; nothing was changed", dir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s is not a directory; move it and run this again; nothing was changed", dir)
+		}
+	}
+	return nil
+}
+
+func (m machine) checkForeign(names []string) error {
+	var foreign []string
+	for _, name := range names {
+		dst := filepath.Join(m.skills, name)
+		if _, err := os.Lstat(dst); err == nil {
+			foreign = append(foreign, dst)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	if len(foreign) == 0 {
+		return nil
+	}
+	return fmt.Errorf("already there, and not in a lock under YUN_HOME %s, so fragua did not install it:\n  %s\nmove or delete it and run the install again, or set YUN_HOME to the one it was installed with; nothing was changed", m.yunHome, strings.Join(foreign, "\n  "))
+}
+
+func globalSkills(yunque string) ([]string, error) {
+	if _, err := os.Stat(filepath.Join(yunque, "skills", sharedSkills)); err != nil {
+		return nil, fmt.Errorf("it has no skills/%s", sharedSkills)
+	}
+	found, err := os.ReadDir(filepath.Join(yunque, "skills"))
+	if err != nil {
+		return nil, err
+	}
+	names := []string{sharedSkills}
+	for _, e := range found {
+		if e.IsDir() && strings.HasPrefix(e.Name(), skillPrefix) && !slices.Contains(excludedSkills, e.Name()) {
+			names = append(names, e.Name())
+		}
+	}
+	if len(names) == 1 {
+		return nil, fmt.Errorf("it has no skills/%s*", skillPrefix)
+	}
+	return names, nil
+}
+
+func newStage(root string) (string, error) {
+	for {
+		if info, err := os.Stat(root); err == nil && info.IsDir() || filepath.Dir(root) == root {
+			return os.MkdirTemp(root, ".fragua-stage-")
+		}
+		root = filepath.Dir(root)
+	}
+}
+
+func hashFiles(dir string) (map[string]string, error) {
+	hashes := map[string]string{}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		hashes[filepath.ToSlash(rel)] = hex.EncodeToString(sum[:])
+		return nil
+	})
+	return hashes, err
+}
