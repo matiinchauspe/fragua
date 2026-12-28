@@ -82,13 +82,16 @@ func yunqueRepo(t *testing.T) (dir, sha string) {
 		"skills/README.md":                        "about the skills",
 		"skills/other/SKILL.md":                   "not a yun skill",
 		"lenses/lens.md":                          "lens",
-		"AGENTS.md":                               "agents",
+		"AGENTS.md":                               "agents\n" + usageRegion,
+		"skills/yun-implement/comment-check":      "#!/bin/sh\n",
+		"scripts/usage-rules":                     usageScript,
 	} {
 		install.Write(t, filepath.Join(dir, p), content)
 	}
-	install.Write(t, filepath.Join(dir, "skills/yun-implement/comment-check"), "#!/bin/sh\n")
-	if err := os.Chmod(filepath.Join(dir, "skills/yun-implement/comment-check"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, p := range []string{"skills/yun-implement/comment-check", "scripts/usage-rules"} {
+		if err := os.Chmod(filepath.Join(dir, p), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	install.Git(t, dir, "add", ".")
 	install.Git(t, dir, "commit", "-qm", "init")
@@ -117,6 +120,7 @@ func TestGlobalInstallPutsTheSkillsInTheAgentConfigAndRecordsThem(t *testing.T) 
 			want := map[string]string{
 				".":                                               "dir",
 				".claude":                                         "dir",
+				".claude/CLAUDE.md":                               usageBlock(m) + " -rw-r--r--",
 				".claude/skills":                                  "dir",
 				".claude/skills/yun-tdd":                          "dir",
 				".claude/skills/yun-tdd/SKILL.md":                 "tdd -rw-r--r--",
@@ -269,6 +273,16 @@ func TestGlobalInstallIsRefusedBeforeAnyWrite(t *testing.T) {
 	install.Git(t, noShared, "commit", "-qm", "init")
 	install.Git(t, noShared, "tag", "v0.1.0")
 
+	withoutScript := changedYunque(t, func(dir string) {
+		install.Git(t, dir, "rm", "-q", "scripts/usage-rules")
+	})
+	withoutRegion := changedYunque(t, func(dir string) {
+		install.Write(t, filepath.Join(dir, "AGENTS.md"), "agents\n")
+	})
+	withEmptyRegion := changedYunque(t, func(dir string) {
+		install.Write(t, filepath.Join(dir, "scripts/usage-rules"), "#!/bin/sh\necho\n")
+	})
+
 	cases := map[string]struct {
 		setup   func(t *testing.T, m machine)
 		version string
@@ -322,6 +336,56 @@ func TestGlobalInstallIsRefusedBeforeAnyWrite(t *testing.T) {
 			yunque: noShared,
 			want:   func(machine) []string { return []string{"_yun-shared"} },
 		},
+		"a Yunque with no usage script": {
+			yunque: withoutScript,
+			want:   func(machine) []string { return []string{"no scripts/usage-rules"} },
+		},
+		"a Yunque with no usage region": {
+			yunque: withoutRegion,
+			want:   func(machine) []string { return []string{"scripts/usage-rules", "AGENTS.md has no usage region"} },
+		},
+		"a Yunque with an empty usage region": {
+			yunque: withEmptyRegion,
+			want:   func(machine) []string { return []string{"scripts/usage-rules", "no rules"} },
+		},
+		"a yunque.mdc fragua did not install": {
+			setup: func(t *testing.T, m machine) { install.Write(t, m.cursorMdc(), "by hand") },
+			want:  func(m machine) []string { return []string{m.cursorMdc(), m.yunHome, "nothing was changed"} },
+		},
+		"a symlinked .cursor/rules": {
+			setup: func(t *testing.T, m machine) { link(t, filepath.Join(m.home, ".cursor/rules")) },
+			want:  func(m machine) []string { return []string{filepath.Join(m.home, ".cursor/rules"), "symlink"} },
+		},
+		"a symlinked CLAUDE.md": {
+			setup: func(t *testing.T, m machine) { link(t, m.claudeMd()) },
+			want:  func(m machine) []string { return []string{m.claudeMd(), "symlink", "nothing was changed"} },
+		},
+		"a CLAUDE.md that is a folder": {
+			setup: func(t *testing.T, m machine) { install.Write(t, filepath.Join(m.claudeMd(), "x"), "x") },
+			want:  func(m machine) []string { return []string{m.claudeMd(), "not a regular file"} },
+		},
+		"a CLAUDE.md with only the opening marker": {
+			setup: func(t *testing.T, m machine) { install.Write(t, m.claudeMd(), "mine\n"+openMarker+"\nrules\n") },
+			want: func(m machine) []string {
+				return []string{m.claudeMd(), "without " + shutMarker, "nothing was changed"}
+			},
+		},
+		"a CLAUDE.md with only the closing marker": {
+			setup: func(t *testing.T, m machine) { install.Write(t, m.claudeMd(), "rules\n"+shutMarker) },
+			want: func(m machine) []string {
+				return []string{m.claudeMd(), "without " + openMarker, "nothing was changed"}
+			},
+		},
+		"a CLAUDE.md with the markers the wrong way round": {
+			setup: func(t *testing.T, m machine) { install.Write(t, m.claudeMd(), shutMarker+"\n"+openMarker+"\n") },
+			want:  func(m machine) []string { return []string{m.claudeMd(), "nothing was changed"} },
+		},
+		"a CLAUDE.md with a block from an install this lock does not know": {
+			setup: func(t *testing.T, m machine) {
+				install.Write(t, m.claudeMd(), openMarker+"\nrules\n"+shutMarker+"\n")
+			},
+			want: func(m machine) []string { return []string{m.claudeMd(), m.yunHome, "nothing was changed"} },
+		},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -370,23 +434,26 @@ func TestInstallingOverAnInstallIsRefusedAndLeavesItWhole(t *testing.T) {
 
 func TestFailureAtAnyStepOfAGlobalInstallLeavesTheHomeAsItWas(t *testing.T) {
 	yunque, _ := yunqueRepo(t)
-	setups := map[string]func(t *testing.T, m machine){
-		"empty home":     func(*testing.T, machine) {},
-		"skills already": func(t *testing.T, m machine) { install.Write(t, m.skills("mine/SKILL.md"), "mine") },
+	setups := map[string]struct {
+		setup func(t *testing.T, m machine)
+		steps int
+	}{
+		"empty home":                {func(*testing.T, machine) {}, 5},
+		"skills already":            {func(t *testing.T, m machine) { install.Write(t, m.skills("mine/SKILL.md"), "mine") }, 5},
+		"personal rules and Cursor": {personalRulesAndCursor, 7},
 	}
-	for name, setup := range setups {
+	for name, c := range setups {
 		t.Run(name, func(t *testing.T) {
 			for failAt := 1; ; failAt++ {
 				m := newMachine(t)
-				setup(t, m)
+				c.setup(t, m)
 				before := m.snapshot(t)
 				restore := install.FailRename(t, failAt)
 				_, err := m.run(t, "install", "--version", "v0.1.0", "--yunque", yunque)
 				restore()
 				if err == nil {
-					// Three skill folders and the lock.
-					if failAt != 5 {
-						t.Errorf("the install took %d steps, want 4", failAt-1)
+					if failAt-1 != c.steps {
+						t.Errorf("the install took %d steps, want %d", failAt-1, c.steps)
 					}
 					return
 				}
@@ -418,6 +485,7 @@ func TestFailureAtAnyStepOfAnUninstallLeavesTheInstallWhole(t *testing.T) {
 	yunque, _ := yunqueRepo(t)
 	for failAt := 1; ; failAt++ {
 		m := newMachine(t)
+		personalRulesAndCursor(t, m)
 		if _, err := m.run(t, "install", "--version", "v0.1.0", "--yunque", yunque); err != nil {
 			t.Fatal(err)
 		}

@@ -17,7 +17,7 @@ const usage = `usage:
   fragua install --repo <path> --version <yunque-sha> [--check-name <check-run-name>] [--yunque <url-or-path>]
   fragua uninstall
 
-install puts Yunque's skills in ~/.claude/skills, and uninstall takes them off again. install --repo puts the factory into a repo instead.
+install puts Yunque's skills in ~/.claude/skills and its usage rules in ~/.claude/CLAUDE.md, and in Cursor's rules when ~/.cursor exists; uninstall takes them off again. install --repo puts the factory into a repo instead.
 
 --check-name is the check run name as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the "Workflow / job" name GitHub's checks list shows`
 
@@ -49,7 +49,7 @@ func runUninstall(args []string, out, errOut io.Writer) error {
 func runInstall(args []string, version string, in io.Reader, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	repo := fs.String("repo", "", "target repo to install the factory into; without it, the skills are installed on this machine")
+	repo := fs.String("repo", "", "target repo to install the factory into; without it, Yunque is installed on this machine")
 	yunqueVersion := fs.String("version", "", "Yunque version (vX.Y.Z) or commit sha to install; with --repo, a commit sha")
 	check := fs.String("check-name", "", "check run name of the repo's required PR check, as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the \"Workflow / job\" name GitHub's checks list shows; asked for when missing")
 	source := fs.String("yunque", defaultYunqueSource, "where the Yunque repo is cloned from")
