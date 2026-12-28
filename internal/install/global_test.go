@@ -594,13 +594,14 @@ func TestFailureAtAnyStepOfAnUninstallLeavesTheInstallWhole(t *testing.T) {
 	installed(t, m)
 	editSkillAndRules(t, m)
 	before := m.snapshot(t)
+	const steps = 10
 	for failAt := 1; !t.Failed(); failAt++ {
 		restore := install.FailRename(t, failAt)
 		_, err := m.run(t, "uninstall")
 		restore()
 		if err == nil {
-			if failAt == 1 {
-				t.Fatal("the uninstall never reached a rename")
+			if failAt-1 != steps {
+				t.Errorf("the uninstall took %d steps, want %d", failAt-1, steps)
 			}
 			return
 		}

@@ -79,7 +79,8 @@ func TestInstallAddsTheUsageRulesAndUninstallRestoresTheConfigExactly(t *testing
 		t.Run(name, func(t *testing.T) {
 			m := newMachine(t)
 			install.Write(t, m.claudeMd(), c.before)
-			if err := os.Chmod(m.claudeMd(), 0o600); err != nil {
+			// Any usual umask takes bits off this mode.
+			if err := os.Chmod(m.claudeMd(), 0o666); err != nil {
 				t.Fatal(err)
 			}
 			before := m.snapshot(t)
@@ -87,8 +88,8 @@ func TestInstallAddsTheUsageRulesAndUninstallRestoresTheConfigExactly(t *testing
 			if got, want := install.Read(t, m.claudeMd()), c.before+c.between+usageBlock(m); got != want {
 				t.Errorf("CLAUDE.md = %q, want %q", got, want)
 			}
-			if info, _ := os.Stat(m.claudeMd()); info.Mode().Perm() != 0o600 {
-				t.Errorf("CLAUDE.md mode = %v, was 0600", info.Mode().Perm())
+			if info, _ := os.Stat(m.claudeMd()); info.Mode().Perm() != 0o666 {
+				t.Errorf("CLAUDE.md mode = %v, was 0666", info.Mode().Perm())
 			}
 			out, err := m.run(t, "uninstall")
 			if err != nil {
