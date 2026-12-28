@@ -2,14 +2,14 @@
   <img src="assets/banner.png" alt="La Fragua" width="640">
 </p>
 
-**You steer. The agent forges.** `fragua` installs La Fragua's software factory into a repository:
-you label a pull request, and an agent reviews it and fixes what it can on GitHub Actions, with
-your machine off.
+**You steer. The agent forges.** `fragua` installs Yunque's agent skills on your machine, and La
+Fragua's software factory into a repository: you label a pull request, and an agent reviews it and
+fixes what it can on GitHub Actions, with your machine off.
 
 > [!IMPORTANT]
-> As of 2026-12-10: `fragua install --repo` installs the review factory into a repo, and its Go and
-> task tests pass. Not built yet: a release, the install on your own machine (`fragua install`
-> without `--repo`), and the TUI that will drive the installer. Not fit for production.
+> As of 2026-12-27: `fragua install` puts Yunque on your machine and `fragua uninstall` takes it
+> off, `fragua install --repo` installs the review factory into a repo, and the Go and task tests
+> pass. Not built yet: a release, and the TUI that will drive the installer. Not fit for production.
 
 ```text
 $ fragua install --repo ../tenaza --version b609606… --check-name "Test and typecheck"
@@ -57,7 +57,36 @@ Before the first run, the repo needs:
 
 6. **Add `agent:review` to a pull request.**
 
-## What it does
+## Install Yunque on your machine
+
+With `fragua` built as in step 1 above:
+
+```bash
+./fragua install --version <yunque-sha>
+```
+
+`--version` takes a commit of [Yunque](https://github.com/matiinchauspe/yunque) or a version it has
+published, a `vX.Y.Z` tag. Without it, `fragua install` picks the highest published version, but
+Yunque has published none yet, so for now it needs the commit.
+
+That writes:
+
+- Yunque's skills, in `~/.claude/skills`;
+- its usage rules, in a marked block of `~/.claude/CLAUDE.md`, and in `~/.cursor/rules/yunque.mdc`
+  if you have a `~/.cursor`;
+- a lock of what it installed, in `~/.yun/.fragua/lock`, or under `$YUN_HOME` if you set it.
+
+It stops, with nothing changed, if a skill folder it would write is already there. To change
+version, uninstall first.
+
+```bash
+./fragua uninstall
+```
+
+This removes what the install wrote, any edit you made to those skills included, and lists it. The
+rest of `CLAUDE.md`, your own skills and everything else in `~/.yun` stay.
+
+## What the factory does
 
 `fragua install --repo` writes the task's code and its workflow together, and never touches the
 repo's `package.json` or `tsconfig.json`:
