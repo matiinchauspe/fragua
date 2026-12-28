@@ -95,7 +95,6 @@ func TestDevIsRefusedWithNothingChanged(t *testing.T) {
 	withoutSkills, _ := yunqueRepo(t)
 	remove(t, filepath.Join(withoutSkills, "skills/yun-tdd"))
 	remove(t, filepath.Join(withoutSkills, "skills/yun-implement"))
-	remove(t, filepath.Join(withoutSkills, "skills/yun-sync-repo"))
 	withoutScript, _ := yunqueRepo(t)
 	remove(t, filepath.Join(withoutScript, "scripts"))
 	withoutRegion, _ := yunqueRepo(t)

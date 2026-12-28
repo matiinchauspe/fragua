@@ -20,9 +20,6 @@ import (
 
 const skillPrefix = "yun-"
 
-// yun-sync-repo only serves the workspace mode that a global install replaces.
-var excludedSkills = []string{"yun-sync-repo"}
-
 var versionPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 
 type GlobalOptions struct {
@@ -426,7 +423,7 @@ func globalSkills(yunque string) ([]string, error) {
 	}
 	names := []string{sharedSkills}
 	for _, e := range found {
-		if e.IsDir() && strings.HasPrefix(e.Name(), skillPrefix) && !slices.Contains(excludedSkills, e.Name()) {
+		if e.IsDir() && strings.HasPrefix(e.Name(), skillPrefix) {
 			names = append(names, e.Name())
 		}
 	}

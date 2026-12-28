@@ -77,7 +77,6 @@ func yunqueRepo(t *testing.T) (dir, sha string) {
 		"skills/yun-tdd/SKILL.md":                 "tdd",
 		"skills/yun-tdd/refs/deep.md":             "deep",
 		"skills/yun-implement/SKILL.md":           "implement",
-		"skills/yun-sync-repo/SKILL.md":           "workspace mode only",
 		"skills/_yun-shared/memory-convention.md": "memory",
 		"skills/README.md":                        "about the skills",
 		"skills/other/SKILL.md":                   "not a yun skill",
