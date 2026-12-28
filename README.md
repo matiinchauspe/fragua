@@ -96,6 +96,22 @@ If you edited an installed skill or the usage rules, both commands first copy yo
 `~/.yun/.fragua/edited/<version>/` and print where it is. Your edit is not merged into the version you
 install, and `fragua` never deletes or overwrites a copy.
 
+### Develop Yunque with `--dev`
+
+Give `--dev` your Yunque checkout, and each installed skill becomes a link into it, so an edit there
+is what your next session loads, in every project:
+
+```bash
+./fragua install --dev ../yunque
+```
+
+Run it again after you add or remove a skill, or change the usage rules in the checkout's
+`AGENTS.md`, which are copied, not linked.
+
+To leave `--dev`, install a version as above, or uninstall. Neither changes your checkout. If you
+delete the linked folder, the skills stop loading until you install a version as above, or link
+another checkout with `--dev`.
+
 ## What the factory does
 
 `fragua install --repo` writes the task's code and its workflow together, and never touches the
