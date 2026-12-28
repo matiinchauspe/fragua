@@ -28,6 +28,7 @@ var versionPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|
 type GlobalOptions struct {
 	YunqueSource  string
 	YunqueVersion string
+	DevFolder     string
 	FraguaVersion string
 	Out           io.Writer
 }
@@ -61,7 +62,8 @@ func thisMachine() (machine, error) {
 
 type globalLock struct {
 	Version     string                       `json:"version"`
-	Sha         string                       `json:"sha"`
+	Sha         string                       `json:"sha,omitempty"`
+	Linked      string                       `json:"linked,omitempty"`
 	Fragua      string                       `json:"fragua"`
 	Skills      map[string]map[string]string `json:"skills"`
 	UsageBlock  usageBlock                   `json:"usageBlock"`
@@ -122,32 +124,22 @@ func Global(o GlobalOptions) error {
 	_, err = os.Stat(m.cursor)
 	hasCursor := err == nil
 
-	if o.YunqueVersion == "" {
-		if o.YunqueVersion, err = latestVersion(o.YunqueSource); err != nil {
-			return err
-		}
+	open := openPublished
+	if o.DevFolder != "" {
+		open = openLinked
 	}
-	rev, label := o.YunqueVersion, "commit "+o.YunqueVersion
-	isTag := versionPattern.MatchString(o.YunqueVersion)
-	if isTag {
-		rev, label = "refs/tags/"+o.YunqueVersion, "version "+o.YunqueVersion
-	}
-	yunque, sha, cleanup, err := fetchYunque(o.YunqueSource, rev, label)
+	yunque, cleanup, err := open(o)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	version := sha[:7]
-	if isTag {
-		version = o.YunqueVersion
-	}
-	names, err := globalSkills(yunque)
+	names, err := globalSkills(yunque.dir)
 	if err != nil {
-		return fmt.Errorf("yunque@%s: %w", sha, err)
+		return fmt.Errorf("%s: %w", yunque.label, err)
 	}
-	rules, err := renderUsage(yunque, "--skills", m.skills)
+	rules, err := renderUsage(yunque.dir, "--skills", m.skills)
 	if err != nil {
-		return fmt.Errorf("yunque@%s: %w", sha, err)
+		return fmt.Errorf("%s: %w", yunque.label, err)
 	}
 	var unowned []string
 	for _, name := range names {
@@ -157,8 +149,8 @@ func Global(o GlobalOptions) error {
 	}
 	var cursorRule string
 	if hasCursor {
-		if cursorRule, err = renderUsage(yunque, "--mdc", "--skills", m.skills); err != nil {
-			return fmt.Errorf("yunque@%s: %w", sha, err)
+		if cursorRule, err = renderUsage(yunque.dir, "--mdc", "--skills", m.skills); err != nil {
+			return fmt.Errorf("%s: %w", yunque.label, err)
 		}
 		if installed.CursorRule == "" {
 			unowned = append(unowned, m.cursorRule)
@@ -180,8 +172,9 @@ func Global(o GlobalOptions) error {
 	defer func() { _ = lockStage.discard() }()
 
 	lock := globalLock{
-		Version:     version,
-		Sha:         sha,
+		Version:     yunque.version,
+		Sha:         yunque.sha,
+		Linked:      yunque.linked,
 		Fragua:      o.FraguaVersion,
 		Skills:      map[string]map[string]string{},
 		CreatedDirs: append(missingDirs(m.skills), missingDirs(filepath.Dir(m.lock))...),
@@ -195,7 +188,7 @@ func Global(o GlobalOptions) error {
 	}
 	for _, name := range names {
 		src := filepath.Join(skillStage.dir, name)
-		if err := copyDisk(filepath.Join(yunque, "skills", name), src); err != nil {
+		if err := yunque.put(name, src); err != nil {
 			return err
 		}
 		if lock.Skills[name], err = hashFiles(src); err != nil {
@@ -251,10 +244,10 @@ func Global(o GlobalOptions) error {
 	if err := commit(entries); err != nil {
 		return err
 	}
-	if installed.Version != "" && installed.Version != version {
-		_, _ = fmt.Fprintf(o.Out, "updated Yunque %s → %s (%s) in %s\n", installed.Version, version, sha, m.skills)
+	if installed.Version != "" && installed.Version != yunque.version {
+		_, _ = fmt.Fprintf(o.Out, "updated Yunque %s → %s (%s) in %s\n", installed.Version, yunque.version, yunque.origin(), m.skills)
 	} else {
-		_, _ = fmt.Fprintf(o.Out, "installed Yunque %s (%s) into %s\n", version, sha, m.skills)
+		_, _ = fmt.Fprintf(o.Out, "installed Yunque %s (%s) into %s\n", yunque.version, yunque.origin(), m.skills)
 	}
 	_, _ = fmt.Fprintf(o.Out, "usage rules in %s\n", m.claudeMd)
 	if hasCursor {
@@ -425,7 +418,7 @@ func (m machine) checkForeign(destinations []string) error {
 
 func globalSkills(yunque string) ([]string, error) {
 	if _, err := os.Stat(filepath.Join(yunque, "skills", sharedSkills)); err != nil {
-		return nil, fmt.Errorf("it has no skills/%s", sharedSkills)
+		return nil, fmt.Errorf("it has no skills/%s; nothing was changed", sharedSkills)
 	}
 	found, err := os.ReadDir(filepath.Join(yunque, "skills"))
 	if err != nil {
@@ -438,7 +431,7 @@ func globalSkills(yunque string) ([]string, error) {
 		}
 	}
 	if len(names) == 1 {
-		return nil, fmt.Errorf("it has no skills/%s*", skillPrefix)
+		return nil, fmt.Errorf("it has no skills/%s*; nothing was changed", skillPrefix)
 	}
 	return names, nil
 }
@@ -457,8 +450,13 @@ func hashFiles(dir string) (map[string]string, error) {
 		if err != nil {
 			return err
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			target, err := os.Readlink(p)
+			hashes[filepath.ToSlash(rel)] = "-> " + target
+			return err
+		}
 		if !d.Type().IsRegular() {
-			// An install writes only files, so this matches no recorded hash.
+			// An install writes only files and links, so this matches nothing recorded.
 			hashes[filepath.ToSlash(rel)] = d.Type().String()
 			return nil
 		}
