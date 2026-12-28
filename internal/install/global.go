@@ -326,19 +326,17 @@ func Uninstall(out io.Writer) error {
 	}
 	removals, removed := m.removeSkills(slices.Collect(maps.Keys(lock.Skills)), skillStage)
 	entries = append(entries, removals...)
-	if config.block != "" {
-		text := config.withoutBlock(lock.UsageBlock.Separator)
-		if text == "" && lock.UsageBlock.CreatedFile {
-			entries = append(entries, entry{dst: m.claudeMd, stage: skillStage})
-			removed = append(removed, m.claudeMd)
-		} else {
-			configEntry, err := config.stage(skillStage, text)
-			if err != nil {
-				return err
-			}
-			entries = append(entries, configEntry)
-			removed = append(removed, "usage rules in "+m.claudeMd)
+	text := config.withoutBlock(lock.UsageBlock.Separator)
+	if config.exists && text == "" && lock.UsageBlock.CreatedFile {
+		entries = append(entries, entry{dst: m.claudeMd, stage: skillStage})
+		removed = append(removed, m.claudeMd)
+	} else if config.block != "" {
+		configEntry, err := config.stage(skillStage, text)
+		if err != nil {
+			return err
 		}
+		entries = append(entries, configEntry)
+		removed = append(removed, "usage rules in "+m.claudeMd)
 	}
 	if _, err := os.Lstat(m.cursorRule); lock.CursorRule != "" && !errors.Is(err, fs.ErrNotExist) {
 		cursorStage, err := newStage(m.cursor)

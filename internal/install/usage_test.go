@@ -137,19 +137,27 @@ func TestWhatTheUserSavesWhileYunqueIsBeingRenderedIsKept(t *testing.T) {
 }
 
 func TestUninstallDeletesAClaudeMdTheInstallCreated(t *testing.T) {
-	for name, setup := range map[string]func(t *testing.T, m machine){
-		"no .claude": func(*testing.T, machine) {},
-		"a .claude with no CLAUDE.md": func(t *testing.T, m machine) {
+	noClaude := func(*testing.T, machine) {}
+	for name, c := range map[string]struct{ setup, edit func(t *testing.T, m machine) }{
+		"no .claude": {setup: noClaude},
+		"a .claude with no CLAUDE.md": {setup: func(t *testing.T, m machine) {
 			install.Write(t, filepath.Join(m.home, ".claude/settings.json"), "{}")
+		}},
+		"the block already deleted by hand": {
+			setup: noClaude,
+			edit:  func(t *testing.T, m machine) { install.Write(t, m.claudeMd(), "") },
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := newMachine(t)
-			setup(t, m)
+			c.setup(t, m)
 			before := m.snapshot(t)
 			installed(t, m)
 			if got := install.Read(t, m.claudeMd()); got != usageBlock(m) {
 				t.Errorf("CLAUDE.md = %q", got)
+			}
+			if c.edit != nil {
+				c.edit(t, m)
 			}
 			out, err := m.run(t, "uninstall")
 			if err != nil {
@@ -244,6 +252,9 @@ func TestTextTheUserAddsOutsideTheBlockSurvivesTheUninstall(t *testing.T) {
 		},
 		"the last newline stripped by an editor": {
 			"# Mine\n", func(s string) string { return strings.TrimSuffix(s, "\n") }, "# Mine\n",
+		},
+		"an empty file that was there, emptied again": {
+			"", func(string) string { return "" }, "",
 		},
 		"a marker quoted inside a line": {
 			"see `" + openMarker + "`\n", func(s string) string { return s }, "see `" + openMarker + "`\n",
