@@ -81,8 +81,11 @@ func readLock(path string) (*globalLock, error) {
 	if err := json.Unmarshal(data, &lock); err != nil {
 		return nil, fmt.Errorf("%s is not a lock fragua can read, so nothing was changed: %w", path, err)
 	}
-	// Uninstalling deletes these names, so one that is a path would reach
-	// outside the skills folder.
+	// The version names a folder to write in and the skills are folders to delete,
+	// so one that is a path would reach outside.
+	if !filepath.IsLocal(lock.Version) || lock.Version != filepath.Base(lock.Version) {
+		return nil, fmt.Errorf("%s names %q, which is not a Yunque version, so nothing was changed", path, lock.Version)
+	}
 	for name := range lock.Skills {
 		if name != filepath.Base(name) || (name != sharedSkills && !strings.HasPrefix(name, skillPrefix)) {
 			return nil, fmt.Errorf("%s names %q, which is not a Yunque skill, so nothing was changed", path, name)
@@ -183,7 +186,13 @@ func Global(o GlobalOptions) error {
 		Skills:      map[string]map[string]string{},
 		CreatedDirs: append(missingDirs(m.skills), missingDirs(filepath.Dir(m.lock))...),
 	}
-	var entries []entry
+	entries, kept, err := m.keepEdits(installed, config, lockStage)
+	if err != nil {
+		return err
+	}
+	if len(kept) > 0 {
+		lock.CreatedDirs = append(lock.CreatedDirs, missingDirs(m.editedDir(installed.Version))...)
+	}
 	for _, name := range names {
 		src := filepath.Join(skillStage.dir, name)
 		if err := copyDisk(filepath.Join(yunque, "skills", name), src); err != nil {
@@ -251,6 +260,7 @@ func Global(o GlobalOptions) error {
 	if hasCursor {
 		_, _ = fmt.Fprintf(o.Out, "usage rules in %s\n", m.cursorRule)
 	}
+	reportEdits(o.Out, kept)
 	return nil
 }
 
@@ -319,7 +329,12 @@ func Uninstall(out io.Writer) error {
 	}
 	defer func() { _ = lockStage.discard() }()
 
-	entries, removed := m.removeSkills(slices.Collect(maps.Keys(lock.Skills)), skillStage)
+	entries, kept, err := m.keepEdits(lock, config, lockStage)
+	if err != nil {
+		return err
+	}
+	removals, removed := m.removeSkills(slices.Collect(maps.Keys(lock.Skills)), skillStage)
+	entries = append(entries, removals...)
 	if config.block != "" {
 		text := config.withoutBlock(lock.UsageBlock.Separator)
 		if text == "" && lock.UsageBlock.CreatedFile {
@@ -357,6 +372,7 @@ func Uninstall(out io.Writer) error {
 	for _, p := range append(removed, emptied...) {
 		_, _ = fmt.Fprintf(out, "  %s\n", p)
 	}
+	reportEdits(out, kept)
 	return errors.Join(err, dirsErr)
 }
 
@@ -433,11 +449,20 @@ func hashFiles(dir string) (map[string]string, error) {
 		if err != nil || d.IsDir() {
 			return err
 		}
-		data, err := os.ReadFile(p)
+		// Finder leaves one in any folder it shows, so it is no edit of the user's.
+		if d.Name() == ".DS_Store" {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(dir, p)
+		if !d.Type().IsRegular() {
+			// An install writes only files, so this matches no recorded hash.
+			hashes[filepath.ToSlash(rel)] = d.Type().String()
+			return nil
+		}
+		data, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}

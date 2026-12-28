@@ -117,6 +117,16 @@ func (f claudeMd) withBlock(rules string, earlier usageBlock) (text string, reco
 	return f.before + record.Separator + block, record
 }
 
+// An editor can strip the file's last newline, which is no edit to the rules.
+func (f claudeMd) blockHash() string {
+	return hash([]byte(strings.TrimSuffix(f.block, "\n") + "\n"))
+}
+
+func (f claudeMd) rules() string {
+	_, rules, _ := strings.Cut(f.block, "\n")
+	return rules[:strings.LastIndex(rules, shutUsageMarker)]
+}
+
 func (f claudeMd) withoutBlock(separator string) string {
 	before := f.before
 	// Any other shape was edited: trimming could join two user lines or take the newline that ends the user's text.

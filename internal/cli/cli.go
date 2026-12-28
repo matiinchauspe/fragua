@@ -21,6 +21,8 @@ install puts Yunque's skills in ~/.claude/skills and its usage rules in ~/.claud
 
 With no --version, install picks the latest published one. Running it again moves this machine to the version asked for, older or newer.
 
+An installed skill or usage rule you edited is copied to $YUN_HOME/.fragua/edited (YUN_HOME is ~/.yun when unset) before install or uninstall replaces or removes it.
+
 --check-name is the check run name as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the "Workflow / job" name GitHub's checks list shows`
 
 func Run(args []string, version string, in io.Reader, out, errOut io.Writer) error {

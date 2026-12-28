@@ -540,14 +540,12 @@ func TestAYunHomeThatCannotHoldTheLockLeavesTheHomeAsItWas(t *testing.T) {
 }
 
 func TestFailureAtAnyStepOfAnUninstallLeavesTheInstallWhole(t *testing.T) {
-	yunque, _ := yunqueRepo(t)
-	for failAt := 1; ; failAt++ {
-		m := newMachine(t)
-		personalRulesAndCursor(t, m)
-		if _, err := m.run(t, "install", "--version", "v0.1.0", "--yunque", yunque); err != nil {
-			t.Fatal(err)
-		}
-		before := m.snapshot(t)
+	m := newMachine(t)
+	personalRulesAndCursor(t, m)
+	installed(t, m)
+	editSkillAndRules(t, m)
+	before := m.snapshot(t)
+	for failAt := 1; !t.Failed(); failAt++ {
 		restore := install.FailRename(t, failAt)
 		_, err := m.run(t, "uninstall")
 		restore()

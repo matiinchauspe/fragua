@@ -226,12 +226,13 @@ func TestAForeignDestinationStopsAnUpdate(t *testing.T) {
 
 func TestFailureAtAnyStepOfAnUpdateLeavesTheEarlierVersionWhole(t *testing.T) {
 	yunque, move := twoVersions(t)
-	const steps = 12
-	for failAt := 1; ; failAt++ {
-		m := newMachine(t)
-		personalRulesAndCursor(t, m)
-		move(t, m, "v0.1.0")
-		before := m.snapshot(t)
+	m := newMachine(t)
+	personalRulesAndCursor(t, m)
+	move(t, m, "v0.1.0")
+	editSkillAndRules(t, m)
+	before := m.snapshot(t)
+	const steps = 15
+	for failAt := 1; !t.Failed(); failAt++ {
 		restore := install.FailRename(t, failAt)
 		_, err := m.run(t, "install", "--version", "v0.2.0", "--yunque", yunque)
 		restore()
