@@ -1,5 +1,3 @@
-// Package install writes the fábrica arriba into a target repo: the factory's
-// skills, each task's code and its workflow, and the lock that records them.
 package install
 
 import (
@@ -44,8 +42,6 @@ type Options struct {
 
 var shaPattern = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 
-// Run is all or nothing: a failure at any step leaves the repo, lock included,
-// as it was.
 func Run(o Options) error {
 	if !shaPattern.MatchString(o.YunqueVersion) {
 		return fmt.Errorf("--version %q is not a Yunque commit sha", o.YunqueVersion)
@@ -77,7 +73,7 @@ func Run(o Options) error {
 		workflows[task] = rendered
 	}
 
-	yunque, sha, cleanup, err := fetchYunque(o.YunqueSource, o.YunqueVersion)
+	yunque, sha, cleanup, err := fetchYunque(o.YunqueSource, o.YunqueVersion, "commit "+o.YunqueVersion)
 	if err != nil {
 		return err
 	}
@@ -101,14 +97,14 @@ func Run(o Options) error {
 		if err := copyDisk(filepath.Join(yunque, "skills", name), src); err != nil {
 			return err
 		}
-		entries = append(entries, entry{src, filepath.Join(o.Repo, ".agents", "skills", name)})
+		entries = append(entries, entry{src, filepath.Join(o.Repo, ".agents", "skills", name), stage})
 	}
 	if needLink {
 		src := filepath.Join(stage, "claude-skills")
 		if err := os.Symlink(claudeSkillsTarget, src); err != nil {
 			return err
 		}
-		entries = append(entries, entry{src, filepath.Join(o.Repo, ".claude", "skills")})
+		entries = append(entries, entry{src, filepath.Join(o.Repo, ".claude", "skills"), stage})
 	}
 	for _, task := range tasks {
 		code := filepath.Join(stage, "tasks", task)
@@ -123,16 +119,16 @@ func Run(o Options) error {
 			return err
 		}
 		entries = append(entries,
-			entry{code, filepath.Join(o.Repo, ".crisol", "agent-workflows", task)},
-			entry{wf, filepath.Join(o.Repo, ".github", "workflows", "agent-"+task+".yml")})
+			entry{code, filepath.Join(o.Repo, ".crisol", "agent-workflows", task), stage},
+			entry{wf, filepath.Join(o.Repo, ".github", "workflows", "agent-"+task+".yml"), stage})
 	}
 	lockSrc := filepath.Join(stage, "lock")
 	if err := writeFile(lockSrc, []byte(renderLock(sha, o.FraguaVersion, skills, tasks)), 0o644); err != nil {
 		return err
 	}
-	entries = append(entries, entry{lockSrc, filepath.Join(o.Repo, ".fragua", "lock")})
+	entries = append(entries, entry{lockSrc, filepath.Join(o.Repo, ".fragua", "lock"), stage})
 
-	if err := commit(entries, stage); err != nil {
+	if err := commit(entries); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(o.Out, "installed %s at yunque@%s into %s\n", strings.Join(tasks, ", "), sha, o.Repo)
@@ -231,8 +227,6 @@ func resolveCheckName(o Options) (string, error) {
 var plainYAML = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9 _.-]*$`)
 var yamlWords = map[string]bool{"true": true, "false": true, "null": true, "yes": true, "no": true, "on": true, "off": true}
 
-// yamlScalar quotes anything YAML would misread (a colon, a leading #,
-// on/off/yes); plain names stay bare.
 func yamlScalar(s string) string {
 	if plainYAML.MatchString(s) && !yamlWords[strings.ToLower(s)] {
 		return s
@@ -268,9 +262,8 @@ func renderLock(sha, fraguaVersion string, skills, tasks []string) string {
 	return b.String()
 }
 
-// Returns the full sha so the lock pins the exact commit even when the caller
-// gave an abbreviation.
-func fetchYunque(source, sha string) (dir, full string, cleanup func(), err error) {
+// full is what a lock pins: the caller may give a tag or an abbreviation.
+func fetchYunque(source, rev, label string) (dir, full string, cleanup func(), err error) {
 	tmp, err := os.MkdirTemp("", "fragua-yunque-")
 	if err != nil {
 		return "", "", nil, err
@@ -288,9 +281,9 @@ func fetchYunque(source, sha string) (dir, full string, cleanup func(), err erro
 		cleanup()
 		return "", "", nil, err
 	}
-	if _, err := git("-C", dir, "checkout", "--quiet", "--detach", sha); err != nil {
+	if _, err := git("-C", dir, "checkout", "--quiet", "--detach", rev); err != nil {
 		cleanup()
-		return "", "", nil, fmt.Errorf("yunque has no commit %s: %w", sha, err)
+		return "", "", nil, fmt.Errorf("yunque has no %s: %w", label, err)
 	}
 	if full, err = git("-C", dir, "rev-parse", "HEAD"); err != nil {
 		cleanup()
@@ -301,9 +294,6 @@ func fetchYunque(source, sha string) (dir, full string, cleanup func(), err erro
 
 const claudeSkillsTarget = "../.agents/skills"
 
-// checkDestinations refuses before any write: a symlinked parent sends deletes
-// and writes outside the repo, and a .claude/skills the repo owns would be
-// hidden or deleted.
 func checkDestinations(repo string) (needLink bool, err error) {
 	for _, rel := range []string{".agents", ".agents/skills", ".claude", ".crisol", ".crisol/agent-workflows", ".fragua", ".github", ".github/workflows"} {
 		p := filepath.Join(repo, rel)
@@ -358,13 +348,13 @@ func checkGates(repo string) error {
 	return fmt.Errorf("%s declares no Gate: without Gates the review would push unverified fixes; declare the commands that prove a change in `gates = [...]`", config)
 }
 
-type entry struct{ src, dst string }
+// stage must be on dst's filesystem: commit moves by rename, which cannot cross them.
+type entry struct{ src, dst, stage string }
 
 // rename is a variable so a test can fail one step of the commit.
 var rename = os.Rename
 
-// The stage sits in the repo because rename cannot cross filesystems.
-func commit(entries []entry, stage string) (err error) {
+func commit(entries []entry) (err error) {
 	var undo []func() error
 	defer func() {
 		if err == nil {
@@ -377,15 +367,19 @@ func commit(entries []entry, stage string) (err error) {
 		}
 	}()
 	for i, e := range entries {
-		created, err := mkdirParents(filepath.Dir(e.dst))
-		if created != "" {
-			undo = append(undo, func() error { return os.RemoveAll(created) })
-		}
-		if err != nil {
-			return err
+		if e.src != "" {
+			parent := filepath.Dir(e.dst)
+			created := missingDirs(parent)
+			undo = append(undo, func() error {
+				_, err := removeEmpty(created)
+				return err
+			})
+			if err := os.MkdirAll(parent, 0o755); err != nil {
+				return err
+			}
 		}
 		if _, err := os.Lstat(e.dst); err == nil {
-			parked := filepath.Join(stage, "previous", strconv.Itoa(i))
+			parked := filepath.Join(e.stage, "previous", strconv.Itoa(i))
 			if err := os.MkdirAll(filepath.Dir(parked), 0o755); err != nil {
 				return err
 			}
@@ -393,6 +387,9 @@ func commit(entries []entry, stage string) (err error) {
 				return err
 			}
 			undo = append(undo, func() error { return os.Rename(parked, e.dst) })
+		}
+		if e.src == "" {
+			continue
 		}
 		if err := rename(e.src, e.dst); err != nil {
 			return err
@@ -402,16 +399,39 @@ func commit(entries []entry, stage string) (err error) {
 	return nil
 }
 
-// mkdirParents returns the topmost directory it had to create, so a rollback
-// removes what the install added and nothing else.
-func mkdirParents(dir string) (created string, err error) {
+// Deepest first: removeEmpty can only remove a parent once its child is gone.
+func missingDirs(dir string) []string {
+	var missing []string
 	for p := dir; ; p = filepath.Dir(p) {
 		if _, err := os.Lstat(p); err == nil || filepath.Dir(p) == p {
-			break
+			return missing
 		}
-		created = p
+		missing = append(missing, p)
 	}
-	return created, os.MkdirAll(dir, 0o755)
+}
+
+// Whatever is still in a folder, the install did not write it.
+func removeEmpty(dirs []string) (removed []string, err error) {
+	for _, dir := range dirs {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return removed, err
+		}
+		if !info.IsDir() {
+			continue
+		}
+		// ErrExist is how a folder that is not empty reports itself.
+		if err := os.Remove(dir); errors.Is(err, fs.ErrExist) {
+			continue
+		} else if err != nil {
+			return removed, err
+		}
+		removed = append(removed, dir)
+	}
+	return removed, nil
 }
 
 func writeFile(p string, data []byte, mode os.FileMode) error {
@@ -421,9 +441,7 @@ func writeFile(p string, data []byte, mode os.FileMode) error {
 	return os.WriteFile(p, data, mode)
 }
 
-// copyTaskCode skips *.test.ts: the tests exercise fragua's code and run in
-// fragua's CI. In a repo with no Bun, a vendored test would fail a PR nobody
-// there can fix.
+// In a repo with no Bun, a vendored *.test.ts would fail a PR nobody there can fix.
 func copyTaskCode(assets fs.FS, src, dst string) error {
 	return fs.WalkDir(assets, src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
