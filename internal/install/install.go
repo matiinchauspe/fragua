@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -262,6 +263,18 @@ func renderLock(sha, fraguaVersion string, skills, tasks []string) string {
 	return b.String()
 }
 
+// A git hook sets some of these, and they outweigh -C: inherited, they would make fragua write to the repo they name.
+var repoVariables = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+
+func gitCommand(args ...string) *exec.Cmd {
+	cmd := exec.Command("git", args...)
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(variable string) bool {
+		name, _, _ := strings.Cut(variable, "=")
+		return slices.Contains(repoVariables, name)
+	})
+	return cmd
+}
+
 // full is what a lock pins: the caller may give a tag or an abbreviation.
 func fetchYunque(source, rev, label string) (dir, full string, cleanup func(), err error) {
 	tmp, err := os.MkdirTemp("", "fragua-yunque-")
@@ -271,7 +284,7 @@ func fetchYunque(source, rev, label string) (dir, full string, cleanup func(), e
 	cleanup = func() { _ = os.RemoveAll(tmp) }
 	dir = filepath.Join(tmp, "yunque")
 	git := func(args ...string) (string, error) {
-		out, err := exec.Command("git", args...).CombinedOutput()
+		out, err := gitCommand(args...).CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(out)))
 		}

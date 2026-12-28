@@ -256,7 +256,7 @@ func Global(o GlobalOptions) error {
 }
 
 func latestVersion(source string) (string, error) {
-	out, err := exec.Command("git", "ls-remote", "--tags", "--refs", source).Output()
+	out, err := gitCommand("ls-remote", "--tags", "--refs", source).Output()
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {

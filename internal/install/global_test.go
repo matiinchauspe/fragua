@@ -523,6 +523,56 @@ func TestFailureAtAnyStepOfAGlobalInstallLeavesTheHomeAsItWas(t *testing.T) {
 	}
 }
 
+func TestAGitEnvironmentPointingAtAnotherRepoIsNotFollowed(t *testing.T) {
+	yunque := changedYunque(t, func(dir string) {
+		install.Write(t, filepath.Join(dir, "skills/yun-review-work/SKILL.md"), "review")
+	})
+	sha := install.Git(t, yunque, "rev-parse", "HEAD")
+	for variable, target := range map[string]string{
+		"GIT_DIR":              ".git",
+		"GIT_WORK_TREE":        ".",
+		"GIT_INDEX_FILE":       ".git/index",
+		"GIT_COMMON_DIR":       ".git",
+		"GIT_OBJECT_DIRECTORY": ".git/objects",
+	} {
+		for name, c := range map[string]struct {
+			args  func(m machine) []string
+			skill string
+		}{
+			"install": {
+				func(machine) []string { return []string{"install", "--yunque", yunque} },
+				".claude/skills/yun-review-work/SKILL.md",
+			},
+			"install --repo": {
+				func(m machine) []string {
+					return []string{"install", "--repo", m.home, "--version", sha, "--check-name", "build", "--yunque", yunque}
+				},
+				".agents/skills/yun-review-work/SKILL.md",
+			},
+		} {
+			t.Run(variable+" on "+name, func(t *testing.T) {
+				other := t.TempDir()
+				install.Git(t, other, "init", "-q")
+				install.Write(t, filepath.Join(other, "mine.md"), "mine")
+				install.Git(t, other, "add", ".")
+				install.Git(t, other, "commit", "-qm", "init")
+				install.Git(t, other, "tag", "v0.1.0")
+				before := install.Snapshot(t, other)
+				m := newMachine(t)
+				install.Write(t, filepath.Join(m.home, ".crisol/config.toml"), "gates = [\"true\"]\n")
+
+				t.Setenv(variable, filepath.Join(other, target))
+				if _, err := m.run(t, c.args(m)...); err != nil {
+					t.Error(err)
+				} else if got := install.Read(t, filepath.Join(m.home, c.skill)); got != "review" {
+					t.Errorf("installed skill = %q, want the Yunque's", got)
+				}
+				assertSame(t, before, install.Snapshot(t, other))
+			})
+		}
+	}
+}
+
 func TestAYunHomeThatCannotHoldTheLockLeavesTheHomeAsItWas(t *testing.T) {
 	yunque, _ := yunqueRepo(t)
 	m := newMachine(t)
