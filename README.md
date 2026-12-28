@@ -79,9 +79,9 @@ That writes:
 It stops, with nothing changed, if a skill folder it would write is already there and `fragua` did
 not install it.
 
-To change version, newer or older, run `fragua install` again. It replaces the installed skills, any
-edit you made to them included, deletes those the new version no longer ships, and rewrites only its
-own block of `CLAUDE.md`. On the version you already have, it restores a skill you deleted.
+To change version, newer or older, run `fragua install` again. It replaces the installed skills,
+deletes those the new version no longer ships, and rewrites only its own block of `CLAUDE.md`. On the
+version you already have, it restores a skill you deleted.
 
 To take Yunque off your machine:
 
@@ -89,8 +89,12 @@ To take Yunque off your machine:
 ./fragua uninstall
 ```
 
-This removes what the install wrote, any edit you made to those skills included, and lists it. The
-rest of `CLAUDE.md`, your own skills and everything else in `~/.yun` stay.
+This removes what the install wrote, and lists it. The rest of `CLAUDE.md`, your own skills and
+everything else in `~/.yun` stay.
+
+If you edited an installed skill or the usage rules, both commands first copy your version to
+`~/.yun/.fragua/edited/<version>/` and print where it is. Your edit is not merged into the version you
+install, and `fragua` never deletes or overwrites a copy.
 
 ## What the factory does
 
