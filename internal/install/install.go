@@ -85,36 +85,36 @@ func Run(o Options) error {
 			return fmt.Errorf("yunque@%s has no skills/%s", sha, name)
 		}
 	}
-	stage, err := os.MkdirTemp(o.Repo, ".fragua-stage-")
+	stage, err := newStage(o.Repo)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(stage) }()
+	defer func() { _ = stage.discard() }()
 
 	var entries []entry
 	for _, name := range append([]string{sharedSkills}, skills...) {
-		src := filepath.Join(stage, "skills", name)
+		src := filepath.Join(stage.dir, "skills", name)
 		if err := copyDisk(filepath.Join(yunque, "skills", name), src); err != nil {
 			return err
 		}
 		entries = append(entries, entry{src, filepath.Join(o.Repo, ".agents", "skills", name), stage})
 	}
 	if needLink {
-		src := filepath.Join(stage, "claude-skills")
+		src := filepath.Join(stage.dir, "claude-skills")
 		if err := os.Symlink(claudeSkillsTarget, src); err != nil {
 			return err
 		}
 		entries = append(entries, entry{src, filepath.Join(o.Repo, ".claude", "skills"), stage})
 	}
 	for _, task := range tasks {
-		code := filepath.Join(stage, "tasks", task)
+		code := filepath.Join(stage.dir, "tasks", task)
 		if err := os.MkdirAll(code, 0o755); err != nil {
 			return err
 		}
 		if err := copyTaskCode(o.Assets, path.Join("tasks", task), code); err != nil {
 			return err
 		}
-		wf := filepath.Join(stage, "workflows", task+".yml")
+		wf := filepath.Join(stage.dir, "workflows", task+".yml")
 		if err := writeFile(wf, workflows[task], 0o644); err != nil {
 			return err
 		}
@@ -122,7 +122,7 @@ func Run(o Options) error {
 			entry{code, filepath.Join(o.Repo, ".crisol", "agent-workflows", task), stage},
 			entry{wf, filepath.Join(o.Repo, ".github", "workflows", "agent-"+task+".yml"), stage})
 	}
-	lockSrc := filepath.Join(stage, "lock")
+	lockSrc := filepath.Join(stage.dir, "lock")
 	if err := writeFile(lockSrc, []byte(renderLock(sha, o.FraguaVersion, skills, tasks)), 0o644); err != nil {
 		return err
 	}
@@ -349,9 +349,42 @@ func checkGates(repo string) error {
 }
 
 // stage must be on dst's filesystem: commit moves by rename, which cannot cross them.
-type entry struct{ src, dst, stage string }
+type entry struct {
+	src, dst string
+	stage    *stage
+}
 
-// rename is a variable so a test can fail one step of the commit.
+type stage struct {
+	dir          string
+	keepPrevious bool
+}
+
+const previousDir = "previous"
+
+func newStage(root string) (*stage, error) {
+	for {
+		if info, err := os.Stat(root); err == nil && info.IsDir() || filepath.Dir(root) == root {
+			dir, err := os.MkdirTemp(root, ".fragua-stage-")
+			return &stage{dir: dir}, err
+		}
+		root = filepath.Dir(root)
+	}
+}
+
+func (s *stage) discard() error {
+	if !s.keepPrevious {
+		return os.RemoveAll(s.dir)
+	}
+	staged, err := os.ReadDir(s.dir)
+	for _, e := range staged {
+		if e.Name() != previousDir {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(s.dir, e.Name())))
+		}
+	}
+	return err
+}
+
+// rename is a variable so a test can fail the commit and its rollback.
 var rename = os.Rename
 
 func commit(entries []entry) (err error) {
@@ -379,14 +412,20 @@ func commit(entries []entry) (err error) {
 			}
 		}
 		if _, err := os.Lstat(e.dst); err == nil {
-			parked := filepath.Join(e.stage, "previous", strconv.Itoa(i))
+			parked := filepath.Join(e.stage.dir, previousDir, strconv.Itoa(i))
 			if err := os.MkdirAll(filepath.Dir(parked), 0o755); err != nil {
 				return err
 			}
 			if err := rename(e.dst, parked); err != nil {
 				return err
 			}
-			undo = append(undo, func() error { return os.Rename(parked, e.dst) })
+			undo = append(undo, func() error {
+				if err := rename(parked, e.dst); err != nil {
+					e.stage.keepPrevious = true
+					return fmt.Errorf("%s could not be put back: %w; its previous content is at %s, so move it back by hand", e.dst, err, parked)
+				}
+				return nil
+			})
 		}
 		if e.src == "" {
 			continue

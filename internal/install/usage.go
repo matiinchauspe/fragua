@@ -99,8 +99,14 @@ func splitUsageBlock(text string) (before, block, after string, err error) {
 	return text[:start], text[start:end], text[end:], nil
 }
 
-func (f claudeMd) withBlock(rules string) (text string, record usageBlock) {
-	record.CreatedFile = !f.exists
+func (f claudeMd) withBlock(rules string, earlier usageBlock) (text string, record usageBlock) {
+	block := openUsageMarker + "\n" + rules + shutUsageMarker + "\n"
+	record.Hash = hash([]byte(block))
+	record.CreatedFile = !f.exists || earlier.CreatedFile
+	if f.block != "" {
+		record.Separator = earlier.Separator
+		return f.before + block + f.after, record
+	}
 	switch {
 	case f.before == "":
 	case strings.HasSuffix(f.before, "\n"):
@@ -108,8 +114,6 @@ func (f claudeMd) withBlock(rules string) (text string, record usageBlock) {
 	default:
 		record.Separator = "\n\n"
 	}
-	block := openUsageMarker + "\n" + rules + shutUsageMarker + "\n"
-	record.Hash = hash([]byte(block))
 	return f.before + record.Separator + block, record
 }
 
@@ -122,8 +126,8 @@ func (f claudeMd) withoutBlock(separator string) string {
 	return before + f.after
 }
 
-func (f claudeMd) stage(stage, text string) (entry, error) {
-	src := filepath.Join(stage, filepath.Base(f.path))
+func (f claudeMd) stage(stage *stage, text string) (entry, error) {
+	src := filepath.Join(stage.dir, filepath.Base(f.path))
 	if err := writeFile(src, []byte(text), f.mode); err != nil {
 		return entry{}, err
 	}

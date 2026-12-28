@@ -490,20 +490,6 @@ func TestGlobalInstallIsRefusedBeforeAnyWrite(t *testing.T) {
 	}
 }
 
-func TestInstallingOverAnInstallIsRefusedAndLeavesItWhole(t *testing.T) {
-	yunque, _ := yunqueRepo(t)
-	m := newMachine(t)
-	if _, err := m.run(t, "install", "--version", "v0.1.0", "--yunque", yunque); err != nil {
-		t.Fatal(err)
-	}
-	before := m.snapshot(t)
-	_, err := m.run(t, "install", "--version", "v0.1.0", "--yunque", yunque)
-	if err == nil || !strings.Contains(err.Error(), "fragua uninstall") || !strings.Contains(err.Error(), m.yunHome) {
-		t.Errorf("error %v should name the uninstall and the YUN_HOME", err)
-	}
-	assertSame(t, before, m.snapshot(t))
-}
-
 func TestFailureAtAnyStepOfAGlobalInstallLeavesTheHomeAsItWas(t *testing.T) {
 	yunque, _ := yunqueRepo(t)
 	setups := map[string]struct {

@@ -19,10 +19,20 @@ var ErrInjected = errors.New("injected")
 
 func FailRename(t *testing.T, n int) (restore func()) {
 	t.Helper()
+	return failRenames(t, func(call int) bool { return call == n })
+}
+
+func FailRenamesFrom(t *testing.T, n int) (restore func()) {
+	t.Helper()
+	return failRenames(t, func(call int) bool { return call >= n })
+}
+
+func failRenames(t *testing.T, fails func(call int) bool) (restore func()) {
+	t.Helper()
 	calls := 0
 	rename = func(from, to string) error {
 		calls++
-		if calls == n {
+		if fails(calls) {
 			return ErrInjected
 		}
 		return os.Rename(from, to)

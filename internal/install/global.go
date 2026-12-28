@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -105,15 +106,15 @@ func Global(o GlobalOptions) error {
 	if err != nil {
 		return err
 	}
-	if installed != nil {
-		return fmt.Errorf("yunque %s is already installed, by the lock under YUN_HOME %s; run `fragua uninstall` first; nothing was changed", installed.Version, m.yunHome)
-	}
 	config, err := readClaudeMd(m.claudeMd)
 	if err != nil {
 		return err
 	}
-	if config.block != "" {
+	if installed == nil && config.block != "" {
 		return fmt.Errorf("%s already has a block between %s and %s, and no lock under YUN_HOME %s records it; delete that block and run the install again, or set YUN_HOME to the one it was installed with; nothing was changed", m.claudeMd, openUsageMarker, shutUsageMarker, m.yunHome)
+	}
+	if installed == nil {
+		installed = &globalLock{}
 	}
 	_, err = os.Stat(m.cursor)
 	hasCursor := err == nil
@@ -145,18 +146,22 @@ func Global(o GlobalOptions) error {
 	if err != nil {
 		return fmt.Errorf("yunque@%s: %w", sha, err)
 	}
-	var destinations []string
+	var unowned []string
 	for _, name := range names {
-		destinations = append(destinations, filepath.Join(m.skills, name))
+		if _, ok := installed.Skills[name]; !ok {
+			unowned = append(unowned, filepath.Join(m.skills, name))
+		}
 	}
 	var cursorRule string
 	if hasCursor {
 		if cursorRule, err = renderUsage(yunque, "--mdc", "--skills", m.skills); err != nil {
 			return fmt.Errorf("yunque@%s: %w", sha, err)
 		}
-		destinations = append(destinations, m.cursorRule)
+		if installed.CursorRule == "" {
+			unowned = append(unowned, m.cursorRule)
+		}
 	}
-	if err := m.checkForeign(destinations); err != nil {
+	if err := m.checkForeign(unowned); err != nil {
 		return err
 	}
 
@@ -164,12 +169,12 @@ func Global(o GlobalOptions) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(skillStage) }()
+	defer func() { _ = skillStage.discard() }()
 	lockStage, err := newStage(m.yunHome)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(lockStage) }()
+	defer func() { _ = lockStage.discard() }()
 
 	lock := globalLock{
 		Version:     version,
@@ -180,7 +185,7 @@ func Global(o GlobalOptions) error {
 	}
 	var entries []entry
 	for _, name := range names {
-		src := filepath.Join(skillStage, name)
+		src := filepath.Join(skillStage.dir, name)
 		if err := copyDisk(filepath.Join(yunque, "skills", name), src); err != nil {
 			return err
 		}
@@ -189,7 +194,15 @@ func Global(o GlobalOptions) error {
 		}
 		entries = append(entries, entry{src, filepath.Join(m.skills, name), skillStage})
 	}
-	text, block := config.withBlock(rules)
+	var dropped []string
+	for name := range installed.Skills {
+		if !slices.Contains(names, name) {
+			dropped = append(dropped, name)
+		}
+	}
+	removals, _ := m.removeSkills(dropped, skillStage)
+	entries = append(entries, removals...)
+	text, block := config.withBlock(rules, installed.UsageBlock)
 	lock.UsageBlock = block
 	configEntry, err := config.stage(skillStage, text)
 	if err != nil {
@@ -201,8 +214,8 @@ func Global(o GlobalOptions) error {
 		if err != nil {
 			return err
 		}
-		defer func() { _ = os.RemoveAll(cursorStage) }()
-		src := filepath.Join(cursorStage, "yunque.mdc")
+		defer func() { _ = cursorStage.discard() }()
+		src := filepath.Join(cursorStage.dir, "yunque.mdc")
 		if err := writeFile(src, []byte(cursorRule), 0o644); err != nil {
 			return err
 		}
@@ -210,11 +223,17 @@ func Global(o GlobalOptions) error {
 		lock.CreatedDirs = append(lock.CreatedDirs, missingDirs(filepath.Dir(m.cursorRule))...)
 		entries = append(entries, entry{src, m.cursorRule, cursorStage})
 	}
+	// A missing folder is never above one that exists, so appending keeps the deepest first.
+	for _, dir := range installed.CreatedDirs {
+		if _, err := os.Lstat(dir); err == nil {
+			lock.CreatedDirs = append(lock.CreatedDirs, dir)
+		}
+	}
 	data, err := json.MarshalIndent(lock, "", "  ")
 	if err != nil {
 		return err
 	}
-	lockSrc := filepath.Join(lockStage, "lock")
+	lockSrc := filepath.Join(lockStage.dir, "lock")
 	if err := writeFile(lockSrc, append(data, '\n'), 0o644); err != nil {
 		return err
 	}
@@ -223,7 +242,11 @@ func Global(o GlobalOptions) error {
 	if err := commit(entries); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(o.Out, "installed Yunque %s (%s) into %s\n", version, sha, m.skills)
+	if installed.Version != "" && installed.Version != version {
+		_, _ = fmt.Fprintf(o.Out, "updated Yunque %s → %s (%s) in %s\n", installed.Version, version, sha, m.skills)
+	} else {
+		_, _ = fmt.Fprintf(o.Out, "installed Yunque %s (%s) into %s\n", version, sha, m.skills)
+	}
 	_, _ = fmt.Fprintf(o.Out, "usage rules in %s\n", m.claudeMd)
 	if hasCursor {
 		_, _ = fmt.Fprintf(o.Out, "usage rules in %s\n", m.cursorRule)
@@ -289,24 +312,14 @@ func Uninstall(out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(skillStage) }()
+	defer func() { _ = skillStage.discard() }()
 	lockStage, err := newStage(m.yunHome)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(lockStage) }()
+	defer func() { _ = lockStage.discard() }()
 
-	var entries []entry
-	var removed []string
-	for name := range lock.Skills {
-		dst := filepath.Join(m.skills, name)
-		if _, err := os.Lstat(dst); errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		entries = append(entries, entry{dst: dst, stage: skillStage})
-		removed = append(removed, dst)
-	}
-	slices.Sort(removed)
+	entries, removed := m.removeSkills(slices.Collect(maps.Keys(lock.Skills)), skillStage)
 	if config.block != "" {
 		text := config.withoutBlock(lock.UsageBlock.Separator)
 		if text == "" && lock.UsageBlock.CreatedFile {
@@ -326,7 +339,7 @@ func Uninstall(out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		defer func() { _ = os.RemoveAll(cursorStage) }()
+		defer func() { _ = cursorStage.discard() }()
 		entries = append(entries, entry{dst: m.cursorRule, stage: cursorStage})
 		removed = append(removed, m.cursorRule)
 	}
@@ -338,13 +351,26 @@ func Uninstall(out io.Writer) error {
 
 	// The stages can sit inside folders the install created, which only go once
 	// they are empty.
-	err = errors.Join(os.RemoveAll(skillStage), os.RemoveAll(lockStage))
+	err = errors.Join(skillStage.discard(), lockStage.discard())
 	emptied, dirsErr := removeEmpty(lock.CreatedDirs)
 	_, _ = fmt.Fprintf(out, "removed Yunque %s:\n", lock.Version)
 	for _, p := range append(removed, emptied...) {
 		_, _ = fmt.Fprintf(out, "  %s\n", p)
 	}
 	return errors.Join(err, dirsErr)
+}
+
+func (m machine) removeSkills(names []string, stage *stage) (entries []entry, removed []string) {
+	slices.Sort(names)
+	for _, name := range names {
+		dst := filepath.Join(m.skills, name)
+		if _, err := os.Lstat(dst); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		entries = append(entries, entry{dst: dst, stage: stage})
+		removed = append(removed, dst)
+	}
+	return entries, removed
 }
 
 func checkDirs(dirs ...string) error {
@@ -399,15 +425,6 @@ func globalSkills(yunque string) ([]string, error) {
 		return nil, fmt.Errorf("it has no skills/%s*", skillPrefix)
 	}
 	return names, nil
-}
-
-func newStage(root string) (string, error) {
-	for {
-		if info, err := os.Stat(root); err == nil && info.IsDir() || filepath.Dir(root) == root {
-			return os.MkdirTemp(root, ".fragua-stage-")
-		}
-		root = filepath.Dir(root)
-	}
 }
 
 func hashFiles(dir string) (map[string]string, error) {

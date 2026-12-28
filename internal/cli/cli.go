@@ -19,7 +19,7 @@ const usage = `usage:
 
 install puts Yunque's skills in ~/.claude/skills and its usage rules in ~/.claude/CLAUDE.md, and in Cursor's rules when ~/.cursor exists; uninstall takes them off again. install --repo puts the factory into a repo instead.
 
-With no --version, install picks the latest published one.
+With no --version, install picks the latest published one. Running it again moves this machine to the version asked for, older or newer.
 
 --check-name is the check run name as the check-runs API reports it: the job's name: if it sets one, else its id, plus the matrix suffix (e.g. build or build (ubuntu-latest, 20)), not the "Workflow / job" name GitHub's checks list shows`
 
