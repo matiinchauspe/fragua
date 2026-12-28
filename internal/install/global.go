@@ -108,13 +108,6 @@ func Global(o GlobalOptions) error {
 	if err != nil {
 		return err
 	}
-	config, err := readClaudeMd(m.claudeMd)
-	if err != nil {
-		return err
-	}
-	if installed == nil && config.block != "" {
-		return fmt.Errorf("%s already has a block between %s and %s, and no lock under YUN_HOME %s records it; delete that block and run the install again, or set YUN_HOME to the one it was installed with; nothing was changed", m.claudeMd, openUsageMarker, shutUsageMarker, m.yunHome)
-	}
 	if installed == nil {
 		installed = &globalLock{}
 	}
@@ -155,6 +148,14 @@ func Global(o GlobalOptions) error {
 	}
 	if err := m.checkForeign(unowned); err != nil {
 		return err
+	}
+	// Read only now: fetching and rendering take seconds, in which the user can save the file.
+	config, err := readClaudeMd(m.claudeMd)
+	if err != nil {
+		return err
+	}
+	if installed.Version == "" && config.block != "" {
+		return fmt.Errorf("%s already has a block between %s and %s, and no lock under YUN_HOME %s records it; delete that block and run the install again, or set YUN_HOME to the one it was installed with; nothing was changed", m.claudeMd, openUsageMarker, shutUsageMarker, m.yunHome)
 	}
 
 	skillStage, err := newStage(m.claude)

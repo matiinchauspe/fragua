@@ -102,6 +102,40 @@ func TestInstallAddsTheUsageRulesAndUninstallRestoresTheConfigExactly(t *testing
 	}
 }
 
+func TestWhatTheUserSavesWhileYunqueIsBeingRenderedIsKept(t *testing.T) {
+	// Cursor's rules are rendered last, so this saves as late as a render can.
+	yunque := changedYunque(t, func(dir string) {
+		save := "#!/bin/sh\n" + `[ "$1" != --mdc ] || { mkdir -p "$HOME/.claude"; echo saved >>"$HOME/.claude/CLAUDE.md"; }` + "\n"
+		install.Write(t, filepath.Join(dir, "scripts/usage-rules"), strings.Replace(usageScript, "#!/bin/sh\n", save, 1))
+	})
+	for name, c := range map[string]struct {
+		setup func(t *testing.T, m machine)
+		want  string
+	}{
+		"in a file that was there": {personalRulesAndCursor, "# Mine\n\nBe brief.\nsaved\n"},
+		"in a file created meanwhile": {func(t *testing.T, m machine) {
+			install.Write(t, filepath.Join(m.home, ".cursor/argv.json"), "{}")
+		}, "saved\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newMachine(t)
+			c.setup(t, m)
+			if _, err := m.run(t, "install", "--version", "v0.1.0", "--yunque", yunque); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := install.Read(t, m.claudeMd()), c.want+"\n"+usageBlock(m); got != want {
+				t.Errorf("CLAUDE.md = %q, want %q", got, want)
+			}
+			if _, err := m.run(t, "uninstall"); err != nil {
+				t.Fatal(err)
+			}
+			if got := install.Read(t, m.claudeMd()); got != c.want {
+				t.Errorf("CLAUDE.md after the uninstall = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
 func TestUninstallDeletesAClaudeMdTheInstallCreated(t *testing.T) {
 	for name, setup := range map[string]func(t *testing.T, m machine){
 		"no .claude": func(*testing.T, machine) {},
