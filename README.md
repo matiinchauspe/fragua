@@ -25,8 +25,7 @@ Before the first run, the repo needs:
 
 ## Put the factory into a repo
 
-1. **Build `fragua`.** There is no release yet, so build it from source. You need Go 1.24 and
-   read access to this private repo.
+1. **Build `fragua`.** There is no release yet, so build it from source. You need Go 1.24.
 
    ```bash
    git clone https://github.com/matiinchauspe/fragua.git
