@@ -7,9 +7,10 @@ Fragua's software factory into a repository: you label a pull request, and an ag
 fixes what it can on GitHub Actions, with your machine off.
 
 > [!IMPORTANT]
-> As of 2026-12-27: `fragua install` puts Yunque on your machine and `fragua uninstall` takes it
+> As of 2026-12-29: `fragua install` puts Yunque on your machine and `fragua uninstall` takes it
 > off, `fragua install --repo` installs the review factory into a repo, and the Go and task tests
-> pass. Not built yet: a release, and the TUI that will drive the installer. Not fit for production.
+> pass. Not built yet: a release of `fragua` itself, and the TUI that will drive the installer. Not
+> fit for production.
 
 ```text
 $ fragua install --repo ../tenaza --version b609606… --check-name "Test and typecheck"
@@ -62,22 +63,25 @@ Before the first run, the repo needs:
 With `fragua` built as in step 1 above:
 
 ```bash
-./fragua install --version <yunque-sha>
+./fragua install
 ```
 
-`--version` takes a commit of [Yunque](https://github.com/matiinchauspe/yunque) or a version it has
-published, a `vX.Y.Z` tag. Without it, `fragua install` picks the highest published version, but
-Yunque has published none yet, so for now it needs the commit.
+This installs the highest version [Yunque](https://github.com/matiinchauspe/yunque) has published.
+To pick another, pass `--version` with a `vX.Y.Z` tag or a commit of Yunque, `v0.1.0` or later.
 
 That writes:
 
 - Yunque's skills, in `~/.claude/skills`;
 - its usage rules, in a marked block of `~/.claude/CLAUDE.md`, and in `~/.cursor/rules/yunque.mdc`
   if you have a `~/.cursor`;
-- a lock of what it installed, in `~/.yun/.fragua/lock`, or under `$YUN_HOME` if you set it.
+- a lock of what it installed, in `~/.yun/.fragua/lock`, or in `$YUN_HOME/.fragua/lock` if you set
+  `YUN_HOME`.
 
-It stops, with nothing changed, if a skill folder it would write is already there and `fragua` did
-not install it.
+Keep `YUN_HOME` the same every time you run `fragua`: with another value it does not find the lock,
+and `uninstall` says that nothing is installed.
+
+It stops, with nothing changed, if a skill folder or a `yunque.mdc` it would write is already there
+and `fragua` did not install it.
 
 To change version, newer or older, run `fragua install` again. It replaces the installed skills,
 deletes those the new version no longer ships, and rewrites only its own block of `CLAUDE.md`. On the
@@ -90,11 +94,11 @@ To take Yunque off your machine:
 ```
 
 This removes what the install wrote, and lists it. The rest of `CLAUDE.md`, your own skills and
-everything else in `~/.yun` stay.
+everything else in `~/.yun`, or in `$YUN_HOME`, stay.
 
 If you edited an installed skill or the usage rules, both commands first copy your version to
-`~/.yun/.fragua/edited/<version>/` and print where it is. Your edit is not merged into the version you
-install, and `fragua` never deletes or overwrites a copy.
+`~/.yun/.fragua/edited/<version>/`, or the same path under `$YUN_HOME`, and print where it is. Your
+edit is not merged into the version you install, and `fragua` never deletes or overwrites a copy.
 
 ### Develop Yunque with `--dev`
 
