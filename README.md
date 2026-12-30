@@ -7,10 +7,10 @@ Fragua's software factory into a repository: you label a pull request, and an ag
 fixes what it can on GitHub Actions, with your machine off.
 
 > [!IMPORTANT]
-> As of 2026-12-29: `fragua install` puts Yunque on your machine and `fragua uninstall` takes it
-> off, `fragua install --repo` installs the review factory into a repo, and the Go and task tests
-> pass. Not built yet: a release of `fragua` itself, and the TUI that will drive the installer. Not
-> fit for production.
+> As of 2026-12-30: `v0.1.0` is the first release, and an early one. `fragua install` puts Yunque on
+> your machine and `fragua uninstall` takes it off, `fragua install --repo` installs the review
+> factory into a repo, and the Go and task tests pass. Not built yet: an update command for `fragua`
+> itself, and the TUI that will drive the installer. Not fit for production.
 
 ```text
 $ fragua install --repo ../tenaza --version b609606… --check-name "Test and typecheck"
@@ -23,14 +23,36 @@ Before the first run, the repo needs:
   - the label agent:review (nothing else can create the label that starts a run)
 ```
 
+## Get `fragua`
+
+On macOS or Linux, arm64 or amd64, paste this in a terminal:
+
+```bash
+(
+  set -e
+  release=https://github.com/matiinchauspe/fragua/releases/latest/download
+  asset="fragua-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
+  cd "$(mktemp -d)"
+  curl -fsSL -O "$release/$asset" -O "$release/checksums.txt"
+  shasum -a 256 --ignore-missing -c checksums.txt
+  chmod +x "$asset"
+  mkdir -p ~/.local/bin
+  mv "$asset" ~/.local/bin/fragua
+)
+```
+
+It downloads the latest release, checks it against that release's checksums, and puts it in
+`~/.local/bin`. If your terminal then answers `command not found: fragua`, that folder is not on your
+`PATH`: add `export PATH="$HOME/.local/bin:$PATH"` to your shell's startup file (`~/.zshrc` on macOS)
+and open a new terminal.
+
+Download it this way and not with a browser: the binary is not notarized by Apple, so macOS may block
+a copy the browser saved. `fragua` also needs `git`. It does not update itself: to move to a newer
+release, paste the same commands again.
+
 ## Put the factory into a repo
 
-1. **Build `fragua`.** There is no release yet, so build it from source. You need Go 1.24.
-
-   ```bash
-   git clone https://github.com/matiinchauspe/fragua.git
-   cd fragua && go build -o fragua ./cmd/fragua
-   ```
+1. **Get `fragua`**, as above.
 
 2. **Declare the repo's Gates.** The target repo needs `.crisol/config.toml` with
    `gates = [...]`: the commands that prove a change. Without them `install` refuses, because the
@@ -39,7 +61,7 @@ Before the first run, the repo needs:
 3. **Install.**
 
    ```bash
-   ./fragua install --repo ../my-repo --version <yunque-sha> --check-name "<job name>"
+   fragua install --repo ../my-repo --version <yunque-sha> --check-name "<job name>"
    ```
 
    - `--version` is the Yunque commit the skills are vendored from.
@@ -59,10 +81,10 @@ Before the first run, the repo needs:
 
 ## Install Yunque on your machine
 
-With `fragua` built as in step 1 above:
+With `fragua` on your machine, as above:
 
 ```bash
-./fragua install
+fragua install
 ```
 
 This installs the highest version [Yunque](https://github.com/matiinchauspe/yunque) has published.
@@ -89,7 +111,7 @@ version you already have, it restores a skill you deleted.
 To take Yunque off your machine:
 
 ```bash
-./fragua uninstall
+fragua uninstall
 ```
 
 This removes what the install wrote, and lists it. The rest of `CLAUDE.md`, your own skills and
@@ -105,7 +127,7 @@ Give `--dev` your Yunque checkout, and each installed skill becomes a link into 
 is what your next session loads, in every project:
 
 ```bash
-./fragua install --dev ../yunque
+fragua install --dev ../yunque
 ```
 
 Run it again after you add or remove a skill, or change the usage rules in the checkout's
@@ -176,12 +198,15 @@ La Fragua groups the tools `fragua` installs:
 
 ## Development
 
+You need Go 1.24 and [Bun](https://bun.sh).
+
 ```bash
+go build -o fragua ./cmd/fragua
 go test ./...
 bun test tasks
 ```
 
-CI runs both on every pull request. Pushing a `v*` tag builds `fragua` for macOS and Linux on
+CI runs both suites on every pull request. Pushing a `v*` tag builds `fragua` for macOS and Linux on
 arm64 and amd64, and publishes a release only if both suites pass.
 
 ## Contributing
