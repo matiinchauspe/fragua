@@ -19,3 +19,7 @@ _Avoid_: component, package, tool
 **Engine**:
 The part of `fragua` that installs, updates, checks and removes Pieces on a person's machine. `install --repo` is not part of it.
 _Avoid_: installer, core
+
+**Project window**:
+The editor window that shows one project's code together with the folders Yunque keeps for that project.
+_Avoid_: workspace, review window
