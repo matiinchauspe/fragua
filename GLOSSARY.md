@@ -11,3 +11,11 @@ _Avoid_: run, job, workflow run
 **Outcome**:
 What a Review ends in: the fixes it keeps (the tip it pushes, carried as its commits), its Verdict or the reason it blocked, and what it publishes — the review, the labels and the comment.
 _Avoid_: Run outcome, result
+
+**Piece**:
+One of the tools `fragua` installs on a person's machine: Yunque, Tenaza, Crisol or Buril.
+_Avoid_: component, package, tool
+
+**Engine**:
+The part of `fragua` that installs, updates, checks and removes Pieces on a person's machine. `install --repo` is not part of it.
+_Avoid_: installer, core
